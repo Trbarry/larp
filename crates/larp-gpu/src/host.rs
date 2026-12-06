@@ -14296,6 +14296,7 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
+            let mut monitor = (0u32, 0u32);
             let oversized = {
                 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
                 #[link(name = "user32")]
@@ -14316,6 +14317,7 @@ impl Host {
                 if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    monitor = (mw, mh);
                     width > mw || height > mh
                 } else {
                     false
@@ -14323,6 +14325,18 @@ impl Host {
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            // Local build: why presents may or may not tear (VRR / G-SYNC
+            // needs tearing allowed, and a swap chain the size of the
+            // monitor: a smaller one is stretched by the compositor).
+            tracing::info!(
+                system_allows = asked.is_ok() && tearing.as_bool(),
+                no_tearing_asked = no_tearing,
+                oversized,
+                swap_chain = format!("{width}x{height}"),
+                monitor = format!("{}x{}", monitor.0, monitor.1),
+                matches_monitor = monitor == (width, height),
+                "swap chain: tearing inputs (VRR needs system_allows, not oversized, and matches_monitor)"
+            );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,

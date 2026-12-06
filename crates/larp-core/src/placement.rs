@@ -64,6 +64,16 @@ pub fn pin_current_thread_to_lesser_cores() {
     imp::pin();
 }
 
+/// Puts the calling thread back on every processor of the process: for a
+/// background thread bound by [`pin_current_thread_to_lesser_cores`] whose
+/// next piece of work is urgent (a pipeline a draw waits for, or the
+/// compile while the title is held at its menu and the better cores idle),
+/// so the scheduler may run it on a faster core. A no-op where nothing was
+/// ever bound or the host refuses; never fails the caller.
+pub fn unpin_current_thread() {
+    imp::unpin();
+}
+
 /// The lesser mask out of `(efficiency class, processors)` per core: every
 /// class below the fastest, or `None` where the host has one class (or no
 /// core names a processor).
@@ -199,6 +209,22 @@ mod imp {
             }
         }
     }
+
+    pub(super) fn unpin() {
+        if super::lesser_cores_mask().is_none() {
+            return;
+        }
+        // SAFETY: plain queries and binds on this thread and the process; a
+        // refusal leaves the thread's mask as it was.
+        unsafe {
+            let (mut process_mask, mut system_mask) = (0usize, 0usize);
+            if GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) == 0 || process_mask == 0
+            {
+                return;
+            }
+            let _ = SetThreadAffinityMask(GetCurrentThread(), process_mask);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -208,6 +234,8 @@ mod imp {
     }
 
     pub(super) fn pin() {}
+
+    pub(super) fn unpin() {}
 }
 
 #[cfg(test)]

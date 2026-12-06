@@ -894,12 +894,12 @@ fn workers() -> &'static Workers {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
+                // Kept on the better cores (frame_thread's binding): the
+                // submitting thread waits on these jobs every frame
+                // (`wide_run`), so they are on the frame's critical path and
+                // a lesser core only lengthens its wait. (Local build: the
+                // lesser-core pin from #1657 is left out for this pool.)
                 crate::host::frame_thread();
-                // A background pool, not a frame thread: the copies and
-                // compares above are memory work, so these kept threads run
-                // on the host's lesser cores rather than beside the title's
-                // threads (after the binding frame_thread just made).
-                larp_core::placement::pin_current_thread_to_lesser_cores();
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {

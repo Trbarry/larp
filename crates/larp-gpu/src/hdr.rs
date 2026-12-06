@@ -69,13 +69,32 @@ pub fn paper_white() -> f32 {
     })
 }
 
+/// The display to take HDR from: the first output of any adapter that
+/// Windows has in HDR mode (PQ / BT.2020), else the first output found.
+/// Adapter 0 / output 0 alone is the primary desktop's: on a hybrid laptop
+/// whose integrated GPU drives an SDR panel while the game is shown on an
+/// HDR TV wired to the discrete card, it named the panel and HDR fell back
+/// to SDR without a word.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        let mut first: Option<DXGI_OUTPUT_DESC1> = None;
+        let mut adapter_index = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_index) {
+                if let Some(d) = output.cast::<IDXGIOutput6>().ok().and_then(|o| o.GetDesc1().ok()) {
+                    if d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                        tracing::info!(adapter = adapter_index, output = output_index, "HDR: a display in HDR mode found");
+                        return Some(d);
+                    }
+                    first.get_or_insert(d);
+                }
+                output_index += 1;
+            }
+            adapter_index += 1;
+        }
+        first
     }
 }
 

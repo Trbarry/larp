@@ -1763,9 +1763,10 @@ fn workers() -> bool {
             let spawned = builder.spawn(move || {
                     // Compiles are background work beside the title's
                     // threads: on a hybrid host these workers run on the
-                    // lesser cores (their priority below is unchanged).
-                    larp_core::placement::pin_current_thread_to_lesser_cores();
+                    // lesser cores (their priority below is unchanged) -
+                    // except for urgent work, bound per pipeline below.
                     let mut raised: Option<bool> = None;
+                    let mut on_lesser: Option<bool> = None;
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -1782,6 +1783,21 @@ fn workers() -> bool {
                             .then(|| BoostGuard::try_acquire(&BOOSTED_REQUESTED, MAX_BOOSTED_REQUESTED))
                             .flatten();
                         let raise = hold_raise || boost.is_some();
+                        // Urgent work may run on any core: a pipeline a draw
+                        // asked for (one driver compile is single-threaded,
+                        // so a lesser core makes the title wait or skip its
+                        // draw longer), and everything while the title is
+                        // held at its menu (the better cores idle then). The
+                        // rest stays on the lesser cores, beside the title.
+                        let lesser = !(holding_input() || boost.is_some());
+                        if on_lesser != Some(lesser) {
+                            on_lesser = Some(lesser);
+                            if lesser {
+                                larp_core::placement::pin_current_thread_to_lesser_cores();
+                            } else {
+                                larp_core::placement::unpin_current_thread();
+                            }
+                        }
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.

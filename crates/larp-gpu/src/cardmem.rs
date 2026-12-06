@@ -171,7 +171,81 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    if let Some(f) = l.figures {
+        auto_drop_step(&f);
+    }
     (l.figures, l.heaps)
+}
+
+/// Levels the layer itself takes off the streamed textures, on top of the
+/// player's ([`TEXTURE_DROP`]), while the card's memory stays past its
+/// budget (local build). Without it nothing ever lowers the use once the
+/// system has moved memory to the PC's (the module comment: only caches
+/// are dropped), and an 8 GB card that went past its budget - a live change
+/// of the upscaler with frame generation on - stayed at a few frames a
+/// second for the rest of the run. The title then sheds the levels through
+/// its own band choice, as for the player's texture detail.
+static AUTO_DROP: AtomicU64 = AtomicU64::new(0);
+/// Looks in a row with the use past the budget, and comfortably under it.
+static OVER_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
+static UNDER_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
+/// Looks past the budget before a level is taken (about two seconds at
+/// the title's usual rate), and comfortably under it before one is given
+/// back (about half a minute).
+const AUTO_DROP_AFTER: u64 = 45;
+const AUTO_RAISE_AFTER: u64 = 900;
+
+/// Whether the automatic texture drop may act (`LARP_AUTO_TEXTURE_DROP=0`
+/// turns it off).
+fn auto_drop_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_AUTO_TEXTURE_DROP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// One look's step of [`AUTO_DROP`].
+fn auto_drop_step(f: &Figures) {
+    if !auto_drop_on() {
+        return;
+    }
+    let auto = AUTO_DROP.load(Relaxed);
+    if f.used > f.budget {
+        UNDER_IN_A_ROW.store(0, Relaxed);
+        let over = OVER_IN_A_ROW.fetch_add(1, Relaxed) + 1;
+        if over >= AUTO_DROP_AFTER && auto < u64::from(MOST_TEXTURE_DROP) {
+            OVER_IN_A_ROW.store(0, Relaxed);
+            AUTO_DROP.store(auto + 1, Relaxed);
+            tracing::warn!(
+                used_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                levels = auto + 1,
+                "card memory: past the budget for {over} looks in a row, streamed textures taken {} level(s) lower \
+                 by the layer until the use is back under its target (LARP_AUTO_TEXTURE_DROP=0 turns this off)",
+                auto + 1
+            );
+        }
+    } else if f.used.saturating_add(f.reserve()) < f.target() {
+        OVER_IN_A_ROW.store(0, Relaxed);
+        let under = UNDER_IN_A_ROW.fetch_add(1, Relaxed) + 1;
+        if under >= AUTO_RAISE_AFTER && auto > 0 {
+            UNDER_IN_A_ROW.store(0, Relaxed);
+            AUTO_DROP.store(auto - 1, Relaxed);
+            tracing::info!(
+                used_mb = f.used >> 20,
+                target_mb = f.target() >> 20,
+                levels = auto - 1,
+                "card memory: comfortably under the target again, the layer's texture drop is now {} level(s)",
+                auto - 1
+            );
+        }
+    } else {
+        OVER_IN_A_ROW.store(0, Relaxed);
+        UNDER_IN_A_ROW.store(0, Relaxed);
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -207,7 +281,7 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    (TEXTURE_DROP.load(Relaxed) + AUTO_DROP.load(Relaxed)).min(u64::from(MOST_TEXTURE_DROP)) as u32
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
