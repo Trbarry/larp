@@ -891,15 +891,55 @@ fn still_hot(g: &mut Guards, block: usize) -> bool {
     }
 }
 
-/// A title write fault opened `block` ([`install`]'s handler): if it was
-/// guarded less than [`hot`]'s time ago, it rests unguarded that long.
+/// How long a block a title write fault has just opened is left open by the
+/// refreshes that take it (`LARP_GUARD_REST=<microseconds>`, 3,000 unless
+/// given; `0`: not at all). After Ocean Drive's `VICTORY_GUARD_REST`: 220 of
+/// a frame's 586 faults came within 3 ms after a refresh had made the block
+/// read-only while the title was still writing it, then made read-only,
+/// written and opened again up to a dozen times a frame. A resting block is
+/// reported written at each asking ([`still_hot`], as [`hot`]'s), so no
+/// write is missed; it is guarded at the first asking after its rest.
+/// Off in tests, which count protections.
+fn rest() -> Option<std::time::Duration> {
+    if cfg!(test) {
+        return None;
+    }
+    static REST: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *REST.get_or_init(|| {
+        let us = std::env::var("LARP_GUARD_REST").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3_000);
+        let keep = (us > 0).then(|| std::time::Duration::from_micros(us.min(1_000_000)));
+        tracing::info!(us = keep.map_or(0, |d| d.as_micros() as u64), "guards: blocks just opened by a write rest unguarded");
+        keep
+    })
+}
+
+/// Resting blocks kept before those whose rest is over are let go of at
+/// once (a block's own is otherwise forgotten when a refresh next takes it).
+const MOST_RESTING: usize = 1 << 16;
+
+/// A title write fault opened `block` ([`install`]'s handler): it rests
+/// unguarded for [`rest`]'s time, and if it was guarded less than [`hot`]'s
+/// time ago, for that long.
 fn faulted(g: &mut Guards, block: usize) {
-    let Some(keep) = hot() else { return };
-    if let Some(at) = g.guarded_at.remove(&block) {
-        let now = std::time::Instant::now();
-        if now.duration_since(at) < keep {
-            g.hot.insert(block, now + keep);
-        }
+    let (hot, rest) = (hot(), rest());
+    if hot.is_none() && rest.is_none() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut until = rest.map(|r| now + r);
+    if let Some(keep) = hot
+        && let Some(at) = g.guarded_at.remove(&block)
+        && now.duration_since(at) < keep
+    {
+        until = Some(now + keep);
+    }
+    let Some(until) = until else { return };
+    if g.hot.len() >= MOST_RESTING {
+        g.hot.retain(|_, u| *u > now);
+    }
+    let e = g.hot.entry(block).or_insert(until);
+    if *e < until {
+        *e = until;
     }
 }
 
@@ -1859,6 +1899,15 @@ fn install() {
             crate::writers::fault(unsafe { (*info).ContextRecord }, at);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Not a guarded block of ours (any more): most often another thread
+        // opened it since this one faulted. The write is made again once
+        // before Windows is asked, a query of 0.3-0.4 ms under the guards'
+        // lock with other faults waiting (Ocean Drive's `again`). Read-only
+        // for another reason, it faults once more and is asked about then.
+        if again(at) {
+            drop(g);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if writable(at) {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
@@ -1955,6 +2004,27 @@ fn accessible(at: usize, write: bool) -> bool {
         _ => false,
     };
     n != 0 && info.State == MEM_COMMIT && can
+}
+
+thread_local! {
+    /// The address this thread's last write fault was made again at with no
+    /// question to Windows ([`again`]), and when.
+    static AGAIN: std::cell::Cell<(usize, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
+}
+
+/// Whether this thread's faulted write to `at`, in no guarded block of
+/// ours, is made again with no question asked: once for an address; a second
+/// fault there within a millisecond is asked about ([`writable`]).
+fn again(at: usize) -> bool {
+    const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
+    let now = std::time::Instant::now();
+    let (last, when) = AGAIN.get();
+    if last == at && when.is_some_and(|w| now.duration_since(w) < NEAR) {
+        AGAIN.set((0, None));
+        return false;
+    }
+    AGAIN.set((at, Some(now)));
+    true
 }
 
 /// Whether `at` is committed read-write memory now.

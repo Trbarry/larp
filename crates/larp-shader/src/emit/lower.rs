@@ -511,6 +511,12 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Which halves of the console wave have a lane where a guard holds, as
+    /// `v_readfirstlane_b32` last exchanged them: `(DXIL block, guard, in_lo,
+    /// in_hi)`. The ballot of one guard value in one block is the same, so a
+    /// later read there takes them again instead of exchanging them anew
+    /// (group barriers). Cleared at each IR block. After Ocean Drive 0ea8124.
+    first_lane_has: Option<(usize, V, V, V)>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -2939,6 +2945,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            first_lane_has: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
@@ -3588,6 +3595,7 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.first_lane_has = None;
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -11035,13 +11043,26 @@ impl<'a> Lower<'a> {
                         let (lo, _) = self.exchange_halves(c, mine);
                         lo
                     } else {
-                        let i32t = self.s.t.i32;
-                        let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
+                        let known = match (guard, self.first_lane_has) {
+                            (Some(g), Some((at, kg, in_lo, in_hi))) if at == c && kg == g => Some((in_lo, in_hi)),
+                            _ => None,
+                        };
+                        let (in_lo, in_hi) = match known {
+                            Some(both) => both,
+                            None => {
+                                let i32t = self.s.t.i32;
+                                let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
+                                let (lo_has, hi_has) = self.exchange_halves(c, has);
+                                let z = self.s.m.i32(0);
+                                let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                                let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
+                                if let Some(g) = guard {
+                                    self.first_lane_has = Some((c, g, in_lo, in_hi));
+                                }
+                                (in_lo, in_hi)
+                            }
+                        };
                         let (lo, hi) = self.exchange_halves(c, mine);
-                        let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
-                        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
                         // neither half has a lane in EXEC: the console reads lane 0
                         let hi = self.s.m.select(c, in_hi, hi, lo);
                         self.s.m.select(c, in_lo, lo, hi)
