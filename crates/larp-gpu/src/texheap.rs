@@ -61,9 +61,38 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// Default top-tier heap size on 12+ GB cards (16/32/32/64/64 MiB pools).
 pub(crate) const BLOCK: u64 = 64 << 20;
+/// Top-tier heap size on <= 8 GiB DXGI local budget cards (8/16/16/32/32 MiB pools).
+const BLOCK_LOW_VRAM: u64 = 32 << 20;
+/// DXGI local budget threshold below which smaller pools are used.
+/// Conservative by design: DXGI budget can sit below physical VRAM when other
+/// processes share the adapter, which is exactly when tighter blocks help most.
+const LOW_VRAM_BUDGET: u64 = 8 << 30;
+
+static ACTIVE_BLOCK: OnceLock<u64> = OnceLock::new();
+
+fn select_block_size(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (8..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
+    if budget.is_some_and(|b| b <= LOW_VRAM_BUDGET) {
+        BLOCK_LOW_VRAM
+    } else {
+        BLOCK
+    }
+}
+
+pub(crate) fn block_size(host: &crate::host::Host) -> u64 {
+    *ACTIVE_BLOCK.get_or_init(|| {
+        let env = std::env::var("LARP_TEX_BLOCK_MB").ok();
+        let budget = host.video_memory().map(|[b, ..]| b);
+        select_block_size(env.as_deref(), budget)
+    })
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -78,6 +107,7 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let block = block_size(host);
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -85,16 +115,18 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
+                         (top block {} MB, med {} MB, tiny {} MB), a heap made while the card's budget allows",
+                        block >> 20,
+                        (block / 2) >> 20,
+                        (block / 4) >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +152,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_size(host));
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -188,4 +220,87 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, BLOCK_LOW_VRAM, LOW_VRAM_BUDGET, select_block_size};
+
+    const SMALL_MOST: u64 = 128 << 10;
+    const MEDIUM_MOST: u64 = 1 << 20;
+    const LARGE_MOST: u64 = 4 << 20;
+    const XLARGE_MOST: u64 = 16 << 20;
+
+    /// Mirrors `d3d12ma/shim.cpp` pool block sizing (`[med, rt, tiny, large, xlarge]`).
+    fn pool_blocks(block: u64) -> [u64; 5] {
+        let tiny = if block >= (16 << 20) { block / 4 } else { block };
+        let med = if block >= (16 << 20) { block / 2 } else { block };
+        [med, block, tiny, med, block]
+    }
+
+    /// Mirrors `d3d12ma/shim.cpp` `place()` routing (`None` = committed heap).
+    fn route(size: u64, is_target: bool, on_small: bool, block: u64) -> Option<usize> {
+        let committed_over = if is_target { block } else { block.min(XLARGE_MOST) };
+        if size > committed_over {
+            return None;
+        }
+        Some(if is_target {
+            1
+        } else if on_small {
+            2
+        } else if size <= MEDIUM_MOST {
+            0
+        } else if size <= LARGE_MOST {
+            3
+        } else {
+            4
+        })
+    }
+
+    #[test]
+    fn block_size_transitions_at_8gib_dxgi_budget() {
+        assert_eq!(select_block_size(None, Some(6 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(select_block_size(None, Some(LOW_VRAM_BUDGET)), BLOCK_LOW_VRAM);
+        assert_eq!(select_block_size(None, Some(LOW_VRAM_BUDGET + 1)), BLOCK);
+        assert_eq!(select_block_size(None, Some(12 << 30)), BLOCK);
+        assert_eq!(select_block_size(None, None), BLOCK);
+    }
+
+    #[test]
+    fn block_size_override_validates_8_to_256_mib() {
+        assert_eq!(select_block_size(Some("8"), Some(16 << 30)), 8 << 20);
+        assert_eq!(select_block_size(Some("256"), Some(6 << 30)), 256 << 20);
+        assert_eq!(select_block_size(Some("7"), Some(6 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(select_block_size(Some("257"), Some(16 << 30)), BLOCK);
+        assert_eq!(select_block_size(Some("bad"), Some(6 << 30)), BLOCK_LOW_VRAM);
+    }
+
+    #[test]
+    fn pool_routing_and_block_fit_at_all_boundaries() {
+        for block in [8 << 20, BLOCK_LOW_VRAM, BLOCK] {
+            let blocks = pool_blocks(block);
+            // 128 KiB boundary: 4 KiB-aligned small pool vs 64 KiB-aligned medium pool.
+            assert_eq!(route(SMALL_MOST, false, true, block), Some(2));
+            assert!(SMALL_MOST <= blocks[2]);
+            assert_eq!(route(SMALL_MOST + 1, false, false, block), Some(0));
+            // 1 MiB boundary: medium [0] vs large [3].
+            assert_eq!(route(MEDIUM_MOST, false, false, block), Some(0));
+            assert!(MEDIUM_MOST <= blocks[0]);
+            assert_eq!(route(MEDIUM_MOST + 1, false, false, block), Some(3));
+            // 4 MiB boundary: large [3] vs xlarge [4].
+            assert_eq!(route(LARGE_MOST, false, false, block), Some(3));
+            assert!(LARGE_MOST <= blocks[3]);
+            assert_eq!(route(LARGE_MOST + 1, false, false, block), Some(4));
+            // 16 MiB boundary (or block when block < 16 MiB): xlarge [4] vs committed.
+            let non_rt_cap = block.min(XLARGE_MOST);
+            assert_eq!(route(non_rt_cap, false, false, block), Some(4));
+            assert!(non_rt_cap <= blocks[4]);
+            assert_eq!(route(non_rt_cap + 1, false, false, block), None);
+            // RT/DS targets route to pool [1] up to `block`, committed above.
+            assert_eq!(route(block, true, false, block), Some(1));
+            assert_eq!(route(block + 1, true, false, block), None);
+        }
+        assert_eq!(pool_blocks(BLOCK_LOW_VRAM), [16 << 20, 32 << 20, 8 << 20, 16 << 20, 32 << 20]);
+        assert_eq!(pool_blocks(BLOCK), [32 << 20, 64 << 20, 16 << 20, 32 << 20, 64 << 20]);
+    }
 }
