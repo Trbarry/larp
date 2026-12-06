@@ -296,6 +296,21 @@ thread_local! {
     static SPIN0: Cell<Spin0> = const { Cell::new(Spin0 { streak: 0, returned: None }) };
 }
 
+/// How long a parked `Sleep(0)` poll waits (`LARP_SPIN0_PARK_US`, 250
+/// unless given; `0`: a `Sleep(1)`, as before). Rust's sleep waits on a
+/// high-resolution waitable timer, so a quarter millisecond is kept to: the
+/// logical core is given up as with `Sleep(1)`, and the poll looks again
+/// four to eight times sooner.
+fn park_for() -> Option<Duration> {
+    static PARK: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| {
+        let us = std::env::var("LARP_SPIN0_PARK_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(250);
+        let park = (us > 0).then(|| Duration::from_micros(us.min(1_000)));
+        tracing::info!(us = park.map_or(0, |d| d.as_micros() as u64), "title Sleep(0) polls park for");
+        park
+    })
+}
+
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call for the
 /// milliseconds asked for. A `Sleep(0)` poll that no yield answers parks
@@ -313,6 +328,14 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
         if park { 1 } else { 0 }
     } else {
         ms
+    };
+    // A park is a short high-resolution wait, not `Sleep(1)`: with the timer
+    // at 1 ms that slept 1-2 ms, past the fence it waits for, on every poll
+    // of the title's that is not met in its first yields (job workers too).
+    let park = ms == 0 && asked == 1;
+    let sleep = |asked: u32| match park_for() {
+        Some(d) if park => std::thread::sleep(d),
+        _ => sleep(asked),
     };
     let noted = |returned: Instant| {
         if ms == 0 {

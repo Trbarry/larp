@@ -228,8 +228,12 @@ fn auto_drop_step(f: &Figures) {
                 auto + 1
             );
         }
-    } else if f.used.saturating_add(f.reserve()) < f.target() {
-        OVER_IN_A_ROW.store(0, Relaxed);
+    } else if f.used < f.target() {
+        // Under the target, not only under the budget: a band of the reserve
+        // between dropping and giving back. Asking for the reserve below the
+        // target as well kept the drop for good, since texture heaps go back
+        // to the system only once empty and the use seldom falls that far.
+        let _ = OVER_IN_A_ROW.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
         let under = UNDER_IN_A_ROW.fetch_add(1, Relaxed) + 1;
         if under >= AUTO_RAISE_AFTER && auto > 0 {
             UNDER_IN_A_ROW.store(0, Relaxed);
@@ -243,7 +247,10 @@ fn auto_drop_step(f: &Figures) {
             );
         }
     } else {
-        OVER_IN_A_ROW.store(0, Relaxed);
+        // Between the target and the budget: a look under the budget takes
+        // one off the count of those over it instead of starting it anew, so
+        // a use that hovers about the budget still adds up to a drop.
+        let _ = OVER_IN_A_ROW.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
         UNDER_IN_A_ROW.store(0, Relaxed);
     }
 }

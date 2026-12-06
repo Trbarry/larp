@@ -67,6 +67,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block_sizes[i];
+        // The title's render and depth targets, used every frame: the last
+        // the system should move out of the card's memory when over budget
+        // (streamed textures stay NORMAL; the alias pool is HIGH already).
+        if (i == 1) pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
