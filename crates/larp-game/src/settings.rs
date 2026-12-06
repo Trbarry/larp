@@ -250,10 +250,18 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("7680x2160", size(7680, 2160)),
+            c("5120x2160", size(5120, 2160)),
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),

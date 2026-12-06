@@ -195,9 +195,16 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
+        const STOCK_MODES: [(u32, u32); 5] = [
+            (1280, 720),
+            (1664, 936),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ];
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        if !STOCK_MODES.contains(&res) {
+            let legacy = if larp_hle::modules::d3d12x::virtual_hud_enabled(res) {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -242,7 +249,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
+    if crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)

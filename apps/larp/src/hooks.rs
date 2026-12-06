@@ -311,6 +311,10 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        assert_eq!(ui_pool_bytes_for(1920, 1200), 0x0540_0000); // 84 MiB (16:10)
+        assert_eq!(ui_pool_bytes_for(2560, 1600), 0x0620_0000); // 98 MiB (16:10)
+        assert_eq!(ui_pool_bytes_for(2880, 1800), 0x06C0_0000); // 108 MiB (16:10)
+        assert_eq!(ui_pool_bytes_for(3840, 2400), 0x0880_0000); // 136 MiB (16:10)
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
