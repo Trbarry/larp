@@ -895,6 +895,11 @@ fn workers() -> &'static Workers {
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
+                // A background pool, not a frame thread: the copies and
+                // compares above are memory work, so these kept threads run
+                // on the host's lesser cores rather than beside the title's
+                // threads (after the binding frame_thread just made).
+                larp_core::placement::pin_current_thread_to_lesser_cores();
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {

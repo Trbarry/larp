@@ -515,7 +515,13 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        // Reads and inflates are background work beside the
+                        // title's threads: on a hybrid host these workers
+                        // run on the lesser cores.
+                        larp_core::placement::pin_current_thread_to_lesser_cores();
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();

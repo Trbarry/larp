@@ -1172,6 +1172,9 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                // Dropping retired objects is background work too: on a
+                // hybrid host this thread runs on the lesser cores.
+                larp_core::placement::pin_current_thread_to_lesser_cores();
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {

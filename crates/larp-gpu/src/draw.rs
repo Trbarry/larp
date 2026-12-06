@@ -26,7 +26,7 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 enum Root {
     #[default]
     None,
@@ -510,6 +510,11 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Per bind point (graphics, compute): what the last successful bind
+    /// rested on ([`BindCache`]); a bind whose key matches it again is
+    /// skipped whole.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    bind_cache: [Option<BindCache>; 2],
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -518,8 +523,71 @@ pub(crate) struct State {
 /// nothing set, and after the list's refreshes were emptied each copy is
 /// asked again), the count of changes and the frame the host copies were
 /// found at (as [`Memo`] keeps its answers), and the pipeline's vertex slots
-/// (0 for the index buffer).
+/// (0 for the index buffer). The change count is a stamp, not an equality:
+/// the recording stands while no change told since it met the ranges it
+/// recorded (`descriptor::stage::met_since`, as a staged view's does), and
+/// the stamp is then brought up to the count so the next check scans only
+/// changes since this draw.
 type InputKey = ((u64, u64), u64, u64, u32);
+
+/// What a whole `State::bind` of one bind point rests on, for the bind
+/// fast path (`State::bind`): the bind after a successful one whose key
+/// is this one again sends nothing the stage loop would send, and does
+/// no work of it the list still needs, so it is skipped. The key is what
+/// the skipped work depends on:
+///
+/// * the pipeline (its object, PSO and root signature) and the bound
+///   heaps, and that the host list already had them set before the bind
+///   (checked against the pre-bind host state there: a set-again, a
+///   foreign pass or a clamp that zeroed them is a miss, as the
+///   `Sent::begin` it leads to is);
+/// * the roots of the bind point, and per root slot the table bound
+///   there, what describes it, whether its list is made, and for a
+///   persistent table its count of writes (`crate::tablefill::writes`):
+///   a fill bound again at the same address is another `Described` or an
+///   unmade list, a table written through `CopyDescriptorsSimple` a
+///   moved count;
+/// * the counts the made lists stand under, read as a stage's bind reads
+///   them (`stage::moved`, the list's refresh epoch and texture writes,
+///   `bufobj::opened`) plus `stage::seq` and the frame, under which the
+///   host-copy answers a bind finds (`Memo`) stand;
+/// * the part of the title's list, the host list, the state's live
+///   serial, the `Sent` epoch (a root signature set or a lone dword written
+///   alone since: `Sent::begin`/`forget`), the length of the upload
+///   blocks (only ever appended to), and the quad bits.
+///
+/// Stored only for a bind the fast path may skip (`State::bind_eligible`:
+/// no stage whose bind does work this key does not cover), and matched
+/// only while every made table list still has nothing owed and no
+/// bytes-named entry. Diagnostics builds never take the path, so their
+/// repeat checks keep seeing every bind.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+struct BindCache {
+    /// The host pipeline object ([`std::ptr`] of it), its PSO and root
+    /// signature as numbers, as `host_pipeline`/`host_roots` keep them.
+    ptr: usize,
+    pso: usize,
+    root: usize,
+    heaps: [usize; 2],
+    quad_bits: u32,
+    list: u64,
+    part: u64,
+    refresh_epoch: u64,
+    texture_writes: u64,
+    opened: u64,
+    moved: u64,
+    seq: u64,
+    frame: u64,
+    sent_epoch: u64,
+    upload_blocks: usize,
+    live: u64,
+    /// The bind point's roots at the bind.
+    roots: Vec<Root>,
+    /// Per root slot of the bind point, at the bind: the table bound
+    /// there, what describes it, a persistent table's writes (else 0),
+    /// and whether its list is made.
+    slots: Vec<(u64, Described, u64, bool)>,
+}
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
@@ -837,6 +905,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.bind_cache = [None, None];
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2001,16 +2070,22 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// Bumped at every `begin` and `forget`: a bind cache keyed on what
+    /// this has sent ([`State::bind_cache`]) misses after either, as a
+    /// bind that would resend an argument does.
+    epoch: u64,
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
+        self.epoch += 1;
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
+        self.epoch += 1;
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
         }
@@ -2172,6 +2247,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            bind_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2241,6 +2317,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *bind_cache = [None, None];
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2911,6 +2988,24 @@ impl State {
         Prepare::Ready
     }
 
+    /// Whether a change told since `stamp` met a range recorded for the
+    /// vertex (`index` false) or index buffers: the copies in
+    /// [`State::input_copies`] are what the recording named, at the
+    /// addresses and lengths it asked for. Every change of what
+    /// `shadow::find` answers for an address is told with its range
+    /// (`descriptor::stage::changed`, as [`Memo`] rests on), so a count
+    /// that moved without meeting any of these ranges left each answer
+    /// the recording used as it was; one that met a range, or whose log
+    /// no longer reaches back to `stamp`, is told here (conservatively,
+    /// as `met_since` is for a staged view).
+    fn recorded_met(&self, stamp: u64, index: bool) -> bool {
+        self.input_copies.iter().filter(|c| c.0 == index).any(|c| {
+            // A length of 0 is an ask without a length in `find`: it
+            // reads on from the address, so the byte there is watched.
+            crate::descriptor::stage::met_since(stamp, (c.2, c.2.saturating_add(c.3.max(1))))
+        })
+    }
+
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
     /// for an indexed draw, the index buffer, on the host list, each brought
     /// up to date when the list is submitted. Recorded where the title set
@@ -2924,8 +3019,38 @@ impl State {
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
-        let vertex_stands = self.input_vertex == Some(vertex_key);
-        let index_stands = !indexed || self.input_index == Some(index_key);
+        // The list, its refreshes, the frame and the slots must match as
+        // before. The change count need not: a recording stands while no
+        // change since its stamp met the ranges it recorded, and its
+        // stamp is then brought up to `at.1` (a change after that count
+        // is past the new stamp and met at the next draw).
+        let vertex_stands = match self.input_vertex {
+            Some((refresh, stamp, frame, wanted)) if refresh == at.0 && frame == at.2 && wanted == slots => {
+                if stamp == at.1 {
+                    true
+                } else if self.recorded_met(stamp, false) {
+                    false
+                } else {
+                    self.input_vertex = Some(vertex_key);
+                    true
+                }
+            }
+            _ => false,
+        };
+        let index_stands = !indexed
+            || match self.input_index {
+                Some((refresh, stamp, frame, wanted)) if refresh == at.0 && frame == at.2 && wanted == 0 => {
+                    if stamp == at.1 {
+                        true
+                    } else if self.recorded_met(stamp, true) {
+                        false
+                    } else {
+                        self.input_index = Some(index_key);
+                        true
+                    }
+                }
+                _ => false,
+            };
         // What stands: its copies' use noted.
         for (index, shadow, address, len) in &self.input_copies {
             let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
@@ -3056,6 +3181,137 @@ impl State {
         }
     }
 
+    /// The key a bind of `p` rests on ([`BindCache`]), read as the stage
+    /// loop would read it: before any of it runs (a count a bind itself
+    /// moves is then a miss at the next bind, never a hit under a list
+    /// built before it moved), with the live/seen state brought to where
+    /// `stage_lists` brings it (idempotent there). `roots` is filled in
+    /// only when the key is stored.
+    fn bind_capture(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> BindCache {
+        let live = if p.stages.iter().any(|s| s.plan.lists) {
+            let live = self.live.begin();
+            self.seen.begin(list, live);
+            self.seen.refreshes_now(list);
+            self.seen.textures_now(list);
+            self.seen.objects_now();
+            live
+        } else {
+            self.live.serial()
+        };
+        let slots = self.table_slots[usize::from(compute)]
+            .iter()
+            .map(|s| {
+                let writes = match s.described {
+                    crate::tablefill::Described::Persistent(i) => crate::tablefill::writes(i),
+                    _ => 0,
+                };
+                (s.table, s.described, writes, s.built.made)
+            })
+            .collect();
+        BindCache {
+            ptr: std::ptr::from_ref(p) as usize,
+            pso: p.pso.as_raw() as usize,
+            root: p.root.as_raw() as usize,
+            heaps: self.heaps,
+            quad_bits: self.quad_bits,
+            list: list.id(),
+            part: self.part,
+            refresh_epoch: list.refresh_key().1,
+            texture_writes: list.texture_writes(),
+            opened: crate::bufobj::opened(),
+            moved: crate::descriptor::stage::moved(),
+            seq: crate::descriptor::stage::seq(),
+            frame: crate::frame::current(),
+            sent_epoch: self.sent.epoch,
+            upload_blocks: self.upload_blocks.len(),
+            live,
+            roots: Vec::new(),
+            slots,
+        }
+    }
+
+    /// Whether the key `got` is the key `key` again ([`BindCache`]): every
+    /// scalar, the slots, and the bind point's roots; and every made
+    /// table list still settled.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    fn bind_hit(&self, key: &BindCache, got: &BindCache, compute: bool) -> bool {
+        got.ptr == key.ptr
+            && got.pso == key.pso
+            && got.root == key.root
+            && got.heaps == key.heaps
+            && got.quad_bits == key.quad_bits
+            && got.list == key.list
+            && got.part == key.part
+            && got.refresh_epoch == key.refresh_epoch
+            && got.texture_writes == key.texture_writes
+            && got.opened == key.opened
+            && got.moved == key.moved
+            && got.seq == key.seq
+            && got.frame == key.frame
+            && got.sent_epoch == key.sent_epoch
+            && got.upload_blocks == key.upload_blocks
+            && got.live == key.live
+            && got.slots == key.slots
+            && key.roots.as_slice() == *self.roots_ref(compute)
+            && self.bind_builts_settled(compute)
+    }
+
+    /// Every made table list of the bind point (and the persistent
+    /// tables) has nothing owed: no entry's making-readable work waits
+    /// for a read, and none names fed-heap bytes the stage would take
+    /// as a slot alone. A bind that leaves either undone does it again
+    /// at the next (`stand`'s owed work, `view_entry`); a bind skipped
+    /// whole must not.
+    fn bind_builts_settled(&self, compute: bool) -> bool {
+        let settled = |b: &Built| !b.made || (b.owed == 0 && b.bytes.is_empty());
+        self.table_slots[usize::from(compute)].iter().all(|s| settled(&s.built))
+            && self.persistent.values().all(|b| settled(b))
+    }
+
+    /// Whether a bind of `p` just done may be skipped whole when its key
+    /// matches again ([`BindCache`]). What a stage does beyond what the
+    /// key covers bars it: reading title memory by address (the
+    /// directory's naming and numbering rides on other threads' work),
+    /// tracing host structures, walking structure sites, heap structures,
+    /// a structure view's user dword, the heap strides/shifts tables, a
+    /// half view's twin, any table entry read outside the lists (a
+    /// sampler table: made readable afresh at every bind, with no owed
+    /// work of its own), and any table list left unsettled.
+    fn bind_eligible(&self, p: &HostPipeline, compute: bool) -> bool {
+        use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES};
+        if !self.bind_builts_settled(compute) {
+            return false;
+        }
+        let view_heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+        for stage in &p.stages {
+            let plan = &stage.plan;
+            if plan.memory
+                || plan.structures
+                || stage.heap_structures
+                || stage.walks_listed
+                || plan.structure_user.iter().any(|u| u.is_some())
+                || stage.root_srvs.iter().any(|&(slot, _)| slot == SLOT_STRIDES || slot == SLOT_SHIFTS)
+            {
+                return false;
+            }
+            for tp in &plan.tables {
+                if !tp.half_dwords.is_empty() {
+                    return false;
+                }
+                if !tp.used.is_empty() {
+                    let in_view = matches!(
+                        (view_heap, self.roots_ref(compute).get(usize::from(tp.slot))),
+                        (Some(h), Some(Root::Table(t))) if h.index(*t).is_some()
+                    );
+                    if !in_view {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -3083,6 +3339,13 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        // What the host list had set before this bind: the bind fast path
+        // below is taken only if it already had this bind's heaps, root
+        // signature and pipeline, so nothing since the stored bind
+        // unset them (a set-again above, foreign work of the layer's, a
+        // clamp: each zeroes these and is a miss).
+        let ci = usize::from(compute);
+        let _pre = (self.host_pipeline, self.host_roots[ci], self.host_heaps);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3128,6 +3391,24 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        // The bind fast path ([`BindCache`]): heaps, root signature and
+        // pipeline are already set as this bind sets them, and what this
+        // bind rests on is what the last successful bind of this bind
+        // point rested on: the stage loop would send nothing and do no
+        // work the list still needs. Diagnostics builds always run it.
+        let captured = self.bind_capture(list, p, compute);
+        #[cfg(not(feature = "diagnostics"))]
+        if _pre == (p.pso.as_raw() as usize, p.root.as_raw() as usize, self.heaps)
+            && self.bind_cache[ci]
+                .as_ref()
+                .is_some_and(|k| self.bind_hit(k, &captured, compute))
+        {
+            return true;
+        }
+        // A miss runs the stage loop: the stored key is dead until this
+        // bind succeeds and stores its own, so no later bind can hit a
+        // key a failed or partial bind left behind.
+        self.bind_cache[ci] = None;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3375,6 +3656,14 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+        }
+        // Kept for the bind fast path ([`BindCache`]): what this bind, read
+        // before it ran, rested on. A bind that could not be skipped whole
+        // stores nothing.
+        if self.bind_eligible(p, compute) {
+            let mut key = captured;
+            key.roots = self.roots_ref(compute).clone();
+            self.bind_cache[ci] = Some(key);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {

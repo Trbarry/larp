@@ -1761,6 +1761,10 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    // Compiles are background work beside the title's
+                    // threads: on a hybrid host these workers run on the
+                    // lesser cores (their priority below is unchanged).
+                    larp_core::placement::pin_current_thread_to_lesser_cores();
                     let mut raised: Option<bool> = None;
                     loop {
                         if leaves(i, steady, holding_input()) {

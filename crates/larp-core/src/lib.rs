@@ -4,11 +4,14 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`placement`]: binding the layer's background pools to a hybrid
+//!   host's lesser cores, so they do not take the title's processors.
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
+pub mod placement;
 pub mod policy;
 pub mod switch;
 
