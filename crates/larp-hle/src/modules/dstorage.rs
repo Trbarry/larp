@@ -520,10 +520,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(|| {
-                        // Reads and inflates are background work beside the
-                        // title's threads: on a hybrid host these workers
-                        // run on the lesser cores.
-                        larp_core::placement::pin_current_thread_to_lesser_cores();
+                        crate::modules::placement::background_thread();
                         work(scheduler)
                     })
                     .is_ok()

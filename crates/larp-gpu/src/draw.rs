@@ -3388,8 +3388,7 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep_pair(&p.pso, &p.root);
         }
         // The bind fast path ([`BindCache`]): heaps, root signature and
         // pipeline are already set as this bind sets them, and what this
