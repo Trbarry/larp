@@ -1123,10 +1123,25 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// The submission number an object let go of now is kept until: the last
+/// one started, or with the queue worker (`LARP_ASYNC_SUBMIT`,
+/// `crate::queue`) holding submissions not started yet, past those too
+/// (each of its queued operations may start two: its own lists and a part
+/// a queue held, released behind them). Above `finished` then even when
+/// nothing runs now.
+#[inline]
+pub(crate) fn safe_async_retire_target(started: u64, finished: u64, pending: u64) -> u64 {
+    if pending == 0 { started } else { started.max(finished).saturating_add(pending.saturating_mul(2)) }
+}
+
+/// Drops `object` once every submission running now (or queued on the
+/// queue worker, `larp-queue`) has finished: at once if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
+    let started = safe_async_retire_target(
+        STARTED.load(Ordering::Acquire),
+        FINISHED.load(Ordering::Acquire),
+        crate::queue::pending_async_work(),
+    );
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -1154,7 +1169,11 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let started = STARTED.load(Ordering::Acquire);
+    let started = safe_async_retire_target(
+        STARTED.load(Ordering::Acquire),
+        FINISHED.load(Ordering::Acquire),
+        crate::queue::pending_async_work(),
+    );
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -2487,6 +2506,14 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    /// True after a buffer/global barrier was recorded on the list, so
+    /// [`HostList::skippable_after_steps`] does not skip submitting a list that
+    /// carries barriers.
+    has_barrier: std::sync::atomic::AtomicBool,
+    /// True for title-owned command lists created by `crate::list`; false for
+    /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
+    /// record commands directly onto the host list without touching `deferred`.
+    title: bool,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -3459,6 +3486,30 @@ struct CardInflight {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+
+/// The bytes of the compare's results area ([`CardWork::differs`], and as
+/// many for the tickets of the fetch inside flights): `LARP_CARD_RESULTS_MB`
+/// megabytes (1 to 64), 8 if unset or not a number there. A dword a piece
+/// of 64 KiB; the area starts again only once no plan is out
+/// ([`Host::card_done`]), and half taken it settles every flight
+/// ([`Host::card_results_low`]), which leaves the card idle.
+fn card_results_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = card_results_mb(std::env::var("LARP_CARD_RESULTS_MB").ok().as_deref());
+        tracing::info!(mb, "card copies: the compare's results area (LARP_CARD_RESULTS_MB)");
+        mb << 20
+    })
+}
+
+/// [`card_results_bytes`]'s megabytes for the switch's value.
+fn card_results_mb(value: Option<&str>) -> u64 {
+    const DEFAULT_MB: u64 = 8;
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| (1..=64).contains(mb))
+        .unwrap_or(DEFAULT_MB)
+}
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -6238,6 +6289,16 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    // What the queue worker holds (`LARP_ASYNC_SUBMIT`) is sent first: the
+    // settle is of everything the title submitted before it (a blocking
+    // fence wait finds its queue's signal sent). Not for a memory value
+    // wait: that settle is made inside a pass over what queues hold, under
+    // `crate::queue`'s release lock, which a signal the worker sends may
+    // wait for; a value a queued submission writes is met once it has run
+    // and landed, and the landing looks at the queues again.
+    if why != WHY_VALUE {
+        crate::queue::flush_async_if_external();
+    }
     let Some(host) = host() else {
         return;
     };
@@ -7103,6 +7164,8 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
+                has_barrier: std::sync::atomic::AtomicBool::new(false),
+                title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -7255,7 +7318,12 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    /// The readback objects' uploads (graphics queue) are returned for the
+    /// caller to send in their place, after `texture_send`
+    /// ([`Host::send_readback_owned`]), so that the copy queue's uploads can
+    /// start ahead of it.
+    #[must_use]
+    fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -7353,63 +7421,17 @@ impl Host {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
-        if owned.is_empty() {
-            return;
-        }
-        self.graphics_send(crate::queues::SEND_READBACK, |t| {
-            owned
-                .iter()
-                .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
-        });
-        let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no host list to send readback objects' bytes up"));
-        };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
-        // SAFETY: the list's last submission finished; live buffers (held
-        // with the list until this one has).
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-                for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
-                }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
-            })()
-        };
-        if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
-        }
-        self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
-        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-        let mut retired_bytes: usize = 0;
-        for send in owned {
-            if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                retired_up.push(send.upload);
-            }
-            held.push(send.copy);
-        }
-        if !retired_up.is_empty() {
-            retire_release(retired_bytes, retired_up);
-        }
-        keep_small(number, (lease, list), held);
+        owned
     }
 
-    fn small_send(&self, number: u64) {
+    /// Taken buffers' and buffer objects' bytes on the copy queue; the
+    /// readback objects' are returned for [`Host::send_readback_owned`].
+    #[must_use]
+    fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
-            return;
+            return Vec::new();
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
@@ -7436,6 +7458,15 @@ impl Host {
                 retire(send.copy);
             }
         }
+        owned
+    }
+
+    /// The readback objects' bytes ([`Host::small_send`],
+    /// [`Host::small_and_heap_send`]) on the graphics queue, behind every
+    /// compute flight in the air that may name them, in their place among
+    /// the sends: after `texture_send`, as before the copy queue's uploads
+    /// were moved ahead of it.
+    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         if owned.is_empty() {
             return;
         }
@@ -7467,16 +7498,45 @@ impl Host {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
         self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_bytes: usize = 0;
         for send in owned {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
             if send.own_buffer() {
-                retire(send.upload);
+                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_up.push(send.upload);
             }
             held.push(send.copy);
         }
+        if !retired_up.is_empty() {
+            retire_release(retired_bytes, retired_up);
+        }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Ahead of submission `number`'s lists, under the submission lock: the
+    /// copy queue's uploads queued so far (the pieces', taken buffers' and
+    /// buffer objects', the fed heap's; batched with copy batching on), not
+    /// yet signalled ([`Host::signal_copies`]). The readback objects'
+    /// bytes, which go to the graphics queue, come back for
+    /// [`Host::send_readback_owned`]. May be called more than once for one
+    /// submission: each call sends what was queued since the last, in order.
+    #[must_use]
+    fn copy_queue_sends(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+        if crate::perf_flags::opt_copy_batch() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            return self.small_and_heap_send(number);
+        }
+        crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        self.pieces_send(number);
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        let owned = if crate::shadow::owned_sends_waiting() { self.small_send(number) } else { Vec::new() };
+        if crate::heapfeed::queued() {
+            crate::heapfeed::send(self, number);
+        }
+        owned
     }
 
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
@@ -7850,6 +7910,22 @@ impl Host {
         }
     }
 
+    /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
+    /// work so [`Host::copy_queue`] can advance and signal concurrently with
+    /// CPU submission preparation. Called under the submission lock, as
+    /// [`Host::copy_send`] is.
+    fn signal_copies(&self) {
+        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            // SAFETY: our queue and its fence.
+            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            }
+            self.copy_sent.store(value, Ordering::Release);
+            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -7860,15 +7936,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
-            }
-            self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
-        }
+        self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -8374,10 +8442,15 @@ impl Host {
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.own_pair().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(Pool::ReadBack, RESULTS).ok_or_else(windows::core::Error::empty)?;
+        // The results' area (`card_results_bytes`): 8 MB by default, two
+        // million pieces. One megabyte (262,144 pieces, 16 GB of declared
+        // ranges in one submission) can be half taken within a few frames
+        // while the card stays busy: the area starts again only when no plan
+        // is out, so each time it is, every flight in the air is settled
+        // (`card_results_low`) and the graphics queue runs dry until the
+        // next submission is prepared and sent.
+        let results = card_results_bytes();
+        let (differs, data) = self.shared_buffer(Pool::ReadBack, results).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         let root = card_compare_root_signature(&self.device)?;
         // SAFETY: the blob's own bytes.
@@ -8397,11 +8470,11 @@ impl Host {
                 fetch: list()?,
                 root,
                 pso,
-                differs: (differs, data as usize, RESULTS),
+                differs: (differs, data as usize, results),
                 fetched: None,
                 taken: 0,
                 out: 0,
-                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+                inflight: if inflight_fetch() { self.make_card_inflight(results) } else { None },
             })
         }
     }
@@ -10242,6 +10315,21 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        // The copy queue's uploads queued so far (`LARP_EARLY_COPY_FLUSH`,
+        // on unless 0): sent and signalled now, before the steps and the
+        // snapshots, so that the transfers run while this submission is
+        // prepared. A submission sent once the graphics queue has run dry
+        // otherwise stands behind a wait for copies that began only as it
+        // was sent. What is queued while it is prepared (the layer's writes
+        // into the fed heap, buffer objects used under an open lock) goes in
+        // the usual place below, behind these on the copy queue.
+        let early_owned = if crate::perf_flags::opt_early_copy_flush() {
+            let owned = self.copy_queue_sends(this_submission);
+            self.signal_copies();
+            owned
+        } else {
+            Vec::new()
+        };
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -10372,7 +10460,7 @@ impl Host {
                     }
                 }
             }
-            list.run_deferred(&mut batch);
+            let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -10391,11 +10479,22 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else {
+            } else if crate::perf_flags::opt_skip_untouched_lists()
+                && !crate::pix::capturing()
+                && !own
+                && list.is_title()
+                && !had_deferred
+                && list.skippable_after_steps()
+            {
+                // Only skip empty title-owned command lists (never internal layer
+                // lists such as present(), rt, capture, or passrec, which record
+                // directly onto the host list without touching `deferred`). Kept
+                // in `runs` for normal allocator reset.
                 #[cfg(feature = "diagnostics")]
-                if list.untouched() {
-                    crate::allocators::sent_untouched();
-                }
+                crate::allocators::skipped_untouched();
+                crate::cardzones::discard(list);
+                crate::hudless::submitted(list.take_hudless());
+            } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
@@ -10447,17 +10546,19 @@ impl Host {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
+            // Said at the 1st, 2nd, 4th, 8th... time: each leaves the card
+            // idle until this submission is sent (`LARP_CARD_RESULTS_MB`).
+            static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if seen.is_power_of_two() {
+                tracing::info!(
+                    times = seen,
+                    ms = format_args!("{:.2}", settling.elapsed().as_secs_f64() * 1000.0),
+                    frame = crate::frame::current(),
+                    "card copies: the compare's results area was half taken; every flight in the air was settled"
+                );
+            }
         }
-        // The pieces' uploads (`crate::pieces`): ahead of everything of
-        // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if !crate::perf_flags::opt_copy_batch() {
-            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            self.pieces_send(this_submission);
-        }
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10468,6 +10569,8 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
+        // (Taken before the copy queue's uploads below, so that they go with
+        // them ahead of `texture_send`.)
         let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
@@ -10491,21 +10594,29 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
-        } else {
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
-            }
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
+        // The copy queue's uploads, ahead of everything of this submission:
+        // the pieces' (`crate::pieces`), taken buffers' and buffer objects'
+        // (`crate::shadow::owned_sends`) and the fed heap's
+        // (`crate::heapfeed`, whichever threads queued them; this
+        // submission's lists go behind them where they are sent,
+        // [`Host::behind_copies`]). Sent and signalled before `texture_send`,
+        // so that the copy queue's transfers overlap its work and the rest of
+        // the preparing instead of starting right before the lists. The
+        // readback objects' bytes go to the graphics queue in their old
+        // place, after `texture_send`.
+        let mut readback_owned = early_owned;
+        readback_owned.extend(self.copy_queue_sends(this_submission));
+        // Signal the copy fence immediately after all copy uploads for this
+        // submission are sent so the copy queue completes and signals
+        // concurrently with sparse/card_before/Touch::of prep work.
+        self.signal_copies();
+        // Textures of the title's events (`crate::texevents`): their copies
+        // ahead of this submission's lists, then the slots the events wrote.
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.texture_send(this_submission);
+        if !readback_owned.is_empty() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            self.send_readback_owned(this_submission, readback_owned);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
@@ -11278,6 +11389,7 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
+        self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -11749,6 +11861,21 @@ impl HostList {
         self.hudless.swap(0, Ordering::Relaxed)
     }
 
+    /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
+    pub(crate) fn mark_title(&mut self) {
+        self.title = true;
+    }
+
+    /// Whether this host list is owned by a title command list (`crate::list`).
+    pub(crate) fn is_title(&self) -> bool {
+        self.title
+    }
+
+    /// Notes that a buffer or global barrier was recorded on this list.
+    pub(crate) fn noted_barrier(&self) {
+        self.has_barrier.store(true, Ordering::Relaxed);
+    }
+
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
@@ -11770,6 +11897,18 @@ impl HostList {
             }
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether nothing recorded since the list was opened does any work
+    /// (see [`HostList::untouched`]), and no buffer or global barrier or
+    /// occlusion query was recorded either: the list may be left out of its
+    /// submission. Checked in [`Host::submit`] alongside `had_deferred` from
+    /// [`HostList::run_deferred`] to avoid re-locking `self.deferred` after
+    /// `at_close.run(false)`.
+    fn skippable_after_steps(&self) -> bool {
+        !self.has_barrier.load(Ordering::Relaxed)
+            && !self.queries.has_work()
+            && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Notes a pipeline the list binds.
@@ -12550,14 +12689,26 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    /// Runs deferred host steps on this list and returns whether `deferred`
+    /// contained any queued work (checked before `at_close.run(false)` clears
+    /// close-time fills).
+    fn run_deferred(&self, batch: &mut Batch) -> bool {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        {
+        let had_deferred = {
             let mut deferred = self.deferred();
+            let had_work = !(deferred.copies.is_empty()
+                && deferred.uploads.is_empty()
+                && deferred.kept.is_empty()
+                && deferred.copies_held.is_empty()
+                && deferred.held.is_empty()
+                && deferred.textures.is_empty()
+                && deferred.writes.is_empty()
+                && deferred.backs.is_empty()
+                && deferred.at_close.is_empty());
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
             deferred.at_close.run(false);
@@ -12572,13 +12723,17 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
-        }
+            had_work
+        };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if !had_deferred {
+            return false;
+        }
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -12773,6 +12928,7 @@ impl HostList {
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        had_deferred
     }
 }
 
@@ -16276,6 +16432,31 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn clone_step_shadow_returns_none_for_out_of_bounds() {
         assert!(clone_step_shadow(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn card_results_mb_reads_the_switch_within_bounds() {
+        assert_eq!(super::card_results_mb(None), 8);
+        assert_eq!(super::card_results_mb(Some("1")), 1);
+        assert_eq!(super::card_results_mb(Some(" 16 ")), 16);
+        assert_eq!(super::card_results_mb(Some("64")), 64);
+        for v in ["0", "65", "", "x", "-1"] {
+            assert_eq!(super::card_results_mb(Some(v)), 8, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn safe_async_retire_target_keeps_past_queued_work() {
+        // No queued work: the last started, as before.
+        assert_eq!(super::safe_async_retire_target(42, 42, 0), 42);
+        assert_eq!(super::safe_async_retire_target(45, 42, 0), 45);
+        // Queued work: strictly above what has finished, past each queued
+        // operation's submissions.
+        assert_eq!(super::safe_async_retire_target(0, 0, 1), 2);
+        assert_eq!(super::safe_async_retire_target(42, 42, 1), 44);
+        assert_eq!(super::safe_async_retire_target(45, 42, 3), 51);
+        assert_eq!(super::safe_async_retire_target(40, 42, 1), 44);
+        assert_eq!(super::safe_async_retire_target(u64::MAX - 1, 0, 2), u64::MAX);
     }
 }
 

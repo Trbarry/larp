@@ -23,6 +23,38 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// [`env_bool`] for an optimization that is off unless asked for: set and
+/// not `0` / `off`.
+#[inline]
+pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = flag_opted_in(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var}, off unless set)");
+        on
+    })
+}
+
+/// Whether an opt-in flag's value turns its optimization on: set, not empty,
+/// and not `0` / `off`.
+fn flag_opted_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| flag_on(Some(v)) && !v.to_str().is_some_and(|v| v.trim().is_empty()))
+}
+
+/// Submissions, signals, waits and presents on the title's queues go to a
+/// worker thread of their own (`larp-queue`, `crate::queue`), in the order
+/// they were made, and the title's call returns at once: the submission's
+/// preparing (`Host::submit`) no longer holds the title's submitting
+/// thread. Off unless `LARP_ASYNC_SUBMIT` is set (and not 0).
+#[inline]
+pub(crate) fn opt_async_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(
+        &ON,
+        "LARP_ASYNC_SUBMIT",
+        "async strict-FIFO larp-queue submission worker",
+    )
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -54,6 +86,19 @@ pub(crate) fn opt_release_held() -> bool {
         &ON,
         "LARP_OPT_RELEASE_HELD",
         "non-blocking release_held + bounded COM reaper",
+    )
+}
+
+/// The copy queue's uploads queued before a submission is prepared go to
+/// the copy queue, signalled, at the start of its preparing
+/// (`crate::host`, `Host::submit`), not only once it is prepared.
+#[inline]
+pub(crate) fn opt_early_copy_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_EARLY_COPY_FLUSH",
+        "early copy-queue submission & immediate copy_fence signal",
     )
 }
 
@@ -121,6 +166,16 @@ pub(crate) fn opt_barrier_batch() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -141,6 +196,18 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn opt_in_flags_are_off_unless_set_to_something_but_zero() {
+        use super::flag_opted_in;
+        assert!(!flag_opted_in(None));
+        for v in ["", " ", "0", "off", " OFF "] {
+            assert!(!flag_opted_in(Some(OsStr::new(v))), "{v:?} should leave it off");
+        }
+        for v in ["1", "on", "yes", " 1 "] {
+            assert!(flag_opted_in(Some(OsStr::new(v))), "{v:?} should turn it on");
         }
     }
 }
