@@ -281,9 +281,10 @@ impl Drop for Staged {
 /// set (and its lock) that no view of it can meet: bounds, and the 64 KiB
 /// blocks its views touch.
 ///
-/// Written only by the set's [`FrameSet::add`] (one writer per set: its
-/// `Mine`, whose mutex orders every add), each record before the view is
-/// pushed. Bounds and blocks are written `SeqCst`, against [`changed`]'s
+/// Written only by the set's [`FrameSet::add`], each record before the
+/// view is pushed. One writer per set: its `Mine`, whose own mutex is held
+/// around every `add` ([`Mine::frame`]) and so orders them; the set's
+/// `inner` mutex is taken only after the record. Bounds and blocks are written `SeqCst`, against [`changed`]'s
 /// `SEQ` stamp then [`RangeFilter::may_meet`], as `FRAMED_FROM`/`FRAMED_TO`
 /// are ([`Mine::frame`]).
 struct RangeFilter {
@@ -478,6 +479,13 @@ impl Drop for FrameSet {
         let mut inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         // Only `changed` reads the ranges, and only while the set is open.
         inner.ranges = Vec::new();
+        // How full its filter's blocks got (a full one rejects no change
+        // within the bounds), in quarters of the 256 bits.
+        #[cfg(feature = "diagnostics")]
+        {
+            let bits: u32 = self.filter.bloom.iter().map(|w| w.load(Relaxed).count_ones()).sum();
+            count(N::BloomBits + (bits as usize / 64).min(3));
+        }
         SETS[0].fetch_sub(1, Relaxed);
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
@@ -784,10 +792,12 @@ pub(crate) fn changed(start: u64, end: u64) {
             count(N::SkippedFramed);
             continue;
         }
+        count(N::LookedSets);
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         count_n(N::LookedFramed, inner.ranges.len() as u64);
         for &(from, to, slot) in &inner.ranges {
-            if from < end
+            if from < to
+                && from < end
                 && start < to
                 && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
             {
@@ -2500,7 +2510,12 @@ enum N {
     /// [`RangeFilter`]; sets whose filter fell back to its bounds (`wide`).
     SkippedFramed = 42,
     WideSets = 43,
-    End = 44,
+    /// Sets of views of per-frame memory a change looked through (not
+    /// skipped); sets ended by how many of their filter's 256 block bits
+    /// were set: under 64, under 128, under 192, the rest.
+    LookedSets = 44,
+    BloomBits = 45,
+    End = 49,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2611,8 +2626,9 @@ pub(crate) fn line(frames: f64) {
          texture views {:.0}), {:.0} records naming no view; {:.1} changes and {:.1} releases of resources with views \
          told ({:.1} of the changes outside the memory of all views of per-frame memory; the changes searched {:.1} size \
          classes of the kept views' ranges and looked at {:.1} \
-         kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory, skipping {:.1} sets of them by their \
-         range filter; {:.1} sets went wide), {:.1} staged views \
+         kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory, looking through {:.1} sets of them and \
+         skipping {:.1} by their range filter; {:.1} sets went wide; sets ended with their filter's bits set \
+         under a quarter, a half, three quarters, more: {:.1}/{:.1}/{:.1}/{:.1}), {:.1} staged views \
          they cleared at the event and {:.1} kept by address they met at the event, {:.1} met by one while made, {:.1} \
          kept by address found met at a use; let go {:.1} \
          kept views of table entries and {:.1} kept by address (idle {IDLE_FRAMES} frames, or cleared); now {kept} kept \
@@ -2640,8 +2656,13 @@ pub(crate) fn line(frames: f64) {
         per(N::Looked.into()),
         per(N::LookedPlaced.into()),
         per(N::LookedFramed.into()),
+        per(N::LookedSets.into()),
         per(N::SkippedFramed.into()),
         per(N::WideSets.into()),
+        per(N::BloomBits + 0),
+        per(N::BloomBits + 1),
+        per(N::BloomBits + 2),
+        per(N::BloomBits + 3),
         per(N::Cleared.into()),
         per(N::MetPlaced.into()),
         per(N::MetWhileMade.into()),
