@@ -568,6 +568,7 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    worker_qos();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -602,6 +603,52 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+    }
+}
+
+/// `LARP_DSTORAGE_ECOQOS=1`: the workers keep the EcoQoS the placement of
+/// background threads gives them (`placement::background_thread`).
+fn eco_qos() -> bool {
+    std::env::var("LARP_DSTORAGE_ECOQOS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+/// Takes the calling worker out of EcoQoS (Windows 11's power throttling of
+/// a thread: lower clocks and efficiency-first scheduling), unless
+/// [`eco_qos`]. They stay on the efficiency cores, below normal priority.
+///
+/// The title waits for these requests: its streaming thread polls the
+/// status entry after each batch (`Sleep(1)` between polls, [`is_complete`])
+/// and places the resources only then, so a request's decode time is how
+/// long a texture stays at its low mip. The workers are idle most of the
+/// time (each about 4% of a core over a 65 s drive, asleep 87% of it; 8 of
+/// them: about 0.3 of a core in all), so running them at full clock when
+/// they do run costs little power on the whole and shortens every batch.
+fn worker_qos() {
+    if eco_qos() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: the pseudo-handle names this thread; the state is the
+        // structure the class takes, with its size. (Ignored where the class
+        // is unknown: Windows 10 before 1709, Wine.)
+        unsafe {
+            SetThreadInformation(
+                GetCurrentThread(),
+                ThreadPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
     }
 }
 
