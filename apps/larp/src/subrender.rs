@@ -113,15 +113,19 @@ const SHADOW_TLS_SIZE: usize = 512;
 
 #[inline(always)]
 fn hash_usize(x: usize) -> usize {
-    // Fibonacci / golden-ratio multiplicative mix; shifted right because record
-    // addresses are at least 16-byte aligned.
-    (x >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)
+    // Fibonacci / golden-ratio multiplicative mix folded from high bits so
+    // power-of-two-spaced addresses (e.g. 1 KiB / 4 KiB apart) spread across
+    // all shards and TLS slots instead of colliding in low bits.
+    let h = (x >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize);
+    h ^ (h >> 32) ^ (h >> 16)
 }
 
 #[inline(always)]
 fn hash_shadow_key(row: usize, thread: usize, index: usize) -> usize {
-    let h = hash_usize(row) ^ thread.wrapping_mul(0x517C_C1B7_2722_0A95usize);
-    h.wrapping_mul(0x9E37_79B9_7F4A_7C15usize) ^ index
+    let h = (hash_usize(row) ^ thread.wrapping_mul(0x517C_C1B7_2722_0A95usize))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15usize)
+        ^ index;
+    h ^ (h >> 32) ^ (h >> 16)
 }
 
 /// The pointers a texture's state record would hold for the queue slots
@@ -928,5 +932,19 @@ mod tests {
         // SAFETY: `shadow_view` returns a leaked 32-byte `View`.
         let copied = unsafe { std::slice::from_raw_parts(v1 as *const u8, 32) };
         assert_eq!(copied, &first_view);
+    }
+
+    #[test]
+    fn hash_usize_spreads_power_of_two_spaced_addresses_across_shards_and_tls() {
+        let mut shards = std::collections::HashSet::new();
+        let mut slots = std::collections::HashSet::new();
+        for i in 0..64usize {
+            let addr = 0x1_0000_0000usize + i * 4096;
+            let h = hash_usize(addr);
+            shards.insert(h & (SHARDS - 1));
+            slots.insert(h & (TRACK_TLS_SIZE - 1));
+        }
+        assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
+        assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
     }
 }
