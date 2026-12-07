@@ -1037,6 +1037,31 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// [`title_groups`] in two (`LARP_DEFER_RECORD`, `crate::list`): the call's
+/// groups read now, on the title's thread (they are the title's memory for
+/// the call only), and duplicate global barriers dropped as
+/// [`title_groups`] drops them ...
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn title_groups_read(count: u32, groups: *const u8) -> Read {
+    let mut read = Read::default();
+    self::read(count, groups, &mut read);
+    read.widen();
+    read.host_access();
+    if crate::perf_flags::opt_barrier_batch() {
+        read.dedup_kept();
+    }
+    read
+}
+
+/// ... and recorded on the list later, in the list's order, as
+/// [`title_groups`] records them ([`record_read`]: the same batching of the
+/// list's locks and the same `HostList::noted_barrier`, which
+/// `LARP_OPT_SKIP_UNTOUCHED_LISTS` reads).
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn title_groups_record(list: &HostList, mut read: Read) -> bool {
+    record_read(list, &mut read)
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1045,35 +1070,6 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
-/// [`title_groups`] in two: the call's groups read now, on the title's
-/// thread ...
-#[cfg(not(feature = "diagnostics"))]
-pub(crate) fn title_groups_read(count: u32, groups: *const u8) -> Read {
-    let mut read = Read::default();
-    self::read(count, groups, &mut read);
-    read.widen();
-    read.host_access();
-    read
-}
-
-/// ... and recorded on the list later, in the list's order.
-#[cfg(not(feature = "diagnostics"))]
-pub(crate) fn title_groups_record(list: &HostList, read: Read) -> bool {
-    for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-        list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-    }
-    for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-        list.twin_out(&read.copies[*at], twin, *sub);
-    }
-    if !(read.kept.is_empty() && read.textures.is_empty()) {
-        record(&list.list7, &read.kept, &read.textures);
-    }
-    for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-        list.twin_in(&read.copies[*at], twin, *sub);
-    }
-    read.orders_indirect
-}
-
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
@@ -1102,42 +1098,50 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        if crate::perf_flags::opt_barrier_batch() {
-            // One take of the list's locks for all the call's textures.
-            let copies = &read.copies;
-            list.stated_all(
-                read.textures
-                    .iter()
-                    .zip(&read.says)
-                    .map(|(texture, &(at, says))| (&copies[at], texture.sub, texture.layout[1], says)),
-            );
-        } else {
-            for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-                list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-            }
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
-        }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
-            if !read.kept.is_empty() {
-                list.noted_barrier();
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
-        }
-        // (The list holds the textures from here: `HostList::stated`.)
-        read.textures.clear();
-        read.copies.clear();
-        read.twins.clear();
-        read.orders_indirect
+        record_read(list, read)
     })
+}
+
+/// The recording half of [`title_groups`] (and [`title_groups_record`]): a
+/// read call's textures told to the list, its barriers recorded, the twins'
+/// copies around them; `read`'s per-call parts cleared. Whether an entry
+/// orders execute-indirect after it.
+fn record_read(list: &HostList, read: &mut Read) -> bool {
+    if crate::perf_flags::opt_barrier_batch() {
+        // One take of the list's locks for all the call's textures.
+        let copies = &read.copies;
+        list.stated_all(
+            read.textures
+                .iter()
+                .zip(&read.says)
+                .map(|(texture, &(at, says))| (&copies[at], texture.sub, texture.layout[1], says)),
+        );
+    } else {
+        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        }
+    }
+    for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+        list.twin_out(&read.copies[*at], twin, *sub);
+    }
+    if !(read.kept.is_empty() && read.textures.is_empty()) {
+        if !read.kept.is_empty() {
+            list.noted_barrier();
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::passes::by(stats::SITE_TITLE);
+        record(&list.list7, &read.kept, &read.textures);
+        #[cfg(feature = "diagnostics")]
+        recorded(list, stats::SITE_TITLE);
+    }
+    for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        list.twin_in(&read.copies[*at], twin, *sub);
+    }
+    // (The list holds the textures from here: `HostList::stated`.)
+    read.textures.clear();
+    read.copies.clear();
+    read.twins.clear();
+    read.orders_indirect
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1718,5 +1722,50 @@ mod dedup_tests {
                 assert_eq!(got, want, "n {n}");
             }
         }
+    }
+}
+
+/// `LARP_DEFER_RECORD`: a title barrier call read at the call and recorded
+/// later (`title_groups_read`, `title_groups_record`) records what
+/// `title_groups` records at once, and notes the barrier for
+/// `LARP_OPT_SKIP_UNTOUCHED_LISTS` as it does.
+#[cfg(all(test, not(feature = "diagnostics")))]
+mod deferred_tests {
+    use super::*;
+    use crate::host::pix_test_support::mock_host_list;
+
+    fn buffer(sync: [u32; 2], access: [u32; 2]) -> BufferRecord {
+        BufferRecord { sync, access, resource: 0, offset: 0, size: 0 }
+    }
+
+    #[test]
+    fn a_barrier_call_read_now_and_recorded_later_records_what_it_records_at_once() {
+        // Buffer entries (global barriers once recorded), some the same.
+        let records = [
+            buffer([0x1, 0x2], [0x1, 0x4]),
+            buffer([0x1, 0x2], [0x1, 0x4]),
+            buffer([0x4, 0x1], [0x8, 0x1]),
+            buffer([0x1, 0x2], [0x1, 0x4]),
+            buffer([0x2, 0x4], [0x4, 0x8]),
+        ];
+        let groups = [
+            Group { kind: GROUP_BUFFER, count: 3, records: records.as_ptr().cast() },
+            Group { kind: GROUP_BUFFER, count: 2, records: records[3..].as_ptr().cast() },
+        ];
+        let (now, now_log) = mock_host_list();
+        let (later, later_log) = mock_host_list();
+        let orders_now = title_groups(&now, 2, groups.as_ptr().cast());
+        let read = title_groups_read(2, groups.as_ptr().cast());
+        let orders_later = title_groups_record(&later, read);
+        assert_eq!(orders_now, orders_later);
+        now_log.assert_no_failures();
+        later_log.assert_no_failures();
+        let (now_ops, later_ops) = (now_log.ops.lock().unwrap().clone(), later_log.ops.lock().unwrap().clone());
+        assert_eq!(now_ops.len(), 1, "{now_ops:?}");
+        assert_eq!(now_ops, later_ops);
+        // The global barriers noted on both: neither list is left out of
+        // its submission as untouched.
+        assert!(!now.skippable_after_steps());
+        assert!(!later.skippable_after_steps());
     }
 }

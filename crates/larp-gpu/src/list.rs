@@ -188,29 +188,122 @@ impl<T> Carried<T> {
     }
 }
 
+/// How a title's commands reach its host lists (`LARP_DEFER_RECORD`,
+/// `crate::perf_flags::defer_mode`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Defer {
+    /// Recorded at once, on the title's thread, as before the queue.
+    Off,
+    /// Queued and the queue run at once, on the title's thread.
+    AtOnce,
+    /// Queued; run when something reads the host list, on that thread.
+    Lazy,
+    /// Queued; run by a worker of the pool, or by a reader of the host
+    /// list that comes first.
+    Worker,
+}
+
+impl Defer {
+    #[inline]
+    fn now() -> Defer {
+        match crate::perf_flags::defer_mode() {
+            0 => Defer::Off,
+            1 => Defer::AtOnce,
+            2 => Defer::Lazy,
+            _ => Defer::Worker,
+        }
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU. With `LARP_DEFER_RECORD` the command is queued on the
 /// list and the queue run ([`drain`]); `f` owns all it reads of the
 /// title's call.
+///
+/// What a queued command may not rest on: the title thread's own state at
+/// the call (a thread local, a note the title's thread made for its next
+/// bind), which the caller reads before queueing (`crate::tablefill::noted`,
+/// `crate::rootsize::bound`, the render phase of `crate::cardzones`); and
+/// title memory the title may write again once the call returns (arrays,
+/// views, the CPU descriptors of targets and clears), which the caller
+/// copies. Its run holds the list's draw state lock, so a command must not
+/// drain its own list (`host_list`, [`drain`]): it is handed the host list.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send + 'static) {
-    if !crate::perf_flags::defer_record() {
+    let mode = Defer::now();
+    if mode == Defer::Off {
         return with_state_now(this, f);
     }
+    queue_op(mode, this, f);
+}
+
+/// [`with_state`] in `mode` (not [`Defer::Off`]).
+fn queue_op(mode: Defer, this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send + 'static) {
     if host_list_raw(this).is_none() {
         return;
     }
+    // The render phase the title records now (`crate::cardzones`, profiler
+    // builds and `LARP_CARD_TIMES` only) is the command's, wherever and
+    // whenever it runs: said again around its run.
+    let op: Op = match crate::cardzones::recording_scope() {
+        None => Box::new(f),
+        Some(scope) => Box::new(move |list: &crate::host::HostList, state: &mut crate::draw::State| {
+            let before = crate::cardzones::title_records(scope);
+            f(list, state);
+            crate::cardzones::title_records(before);
+        }),
+    };
     // SAFETY: the title passes one of our lists.
     let queued = unsafe { &(*this.cast::<List>()).queued };
-    queued.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    if crate::perf_flags::defer_worker() {
-        workers::schedule(this);
-    } else if !crate::perf_flags::defer_lazy() {
-        drain(this);
+    queued.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+    match mode {
+        Defer::Worker => workers::schedule(this),
+        Defer::Lazy => {}
+        Defer::Off | Defer::AtOnce => drain_as(mode, this),
     }
 }
 
 /// The threads that run the title lists' queues (`LARP_DEFER_RECORD=worker`)
 /// while the title records on.
+///
+/// perso (port of upstream #2766 onto our branch): what a command run on a
+/// worker, or later on the title's thread (`lazy`), does with the per-thread
+/// state of our own paths:
+/// - `crate::draw`'s `CAST_USE` and `STORES`, the copy memo's scope
+///   (`crate::descriptor::host::memo_scope`), the null views of a stage
+///   bind, the fed heap's kept answers, the texture lookup cache, a stage's
+///   per-frame views (`crate::descriptor::stage`'s `Mine`), the target view
+///   heaps (`crate::host`'s `TARGET_VIEWS`): set and read within one bind,
+///   or checked against shared generations: any thread will do.
+/// - The per-list bind cache, the persistent lists' settledness
+///   (`LARP_OPT_BIND_SETTLED`) and the pipelines a list keeps
+///   (`LARP_OPT_BIND_KEPT`) are the draw state's, run under its lock.
+/// - Read at the title's call and carried: a table's fill note
+///   (`crate::tablefill::noted`), a root view's size (`crate::rootsize`),
+///   the render phase (`crate::cardzones::recording_scope`), the views of
+///   the targets set (`State::set_targets_read`) and cleared, a barrier
+///   call's groups (`crate::barriers::title_groups_read`, which drops the
+///   same duplicates and notes the same barriers for
+///   `LARP_OPT_SKIP_UNTOUCHED_LISTS` as `title_groups`).
+/// - The direct feed (`LARP_FEED_DIRECT`, `LARP_OPT_FEED_RANGES`) is fed by
+///   the title's announcements on the title's threads; a bind only reads
+///   the fed heap: nothing of it moves.
+/// - Submissions (`crate::queue`'s `execute`) drain every list on the
+///   submitting thread first, so `LARP_ASYNC_SUBMIT` and
+///   `LARP_COALESCE_SENDS` take host lists recorded and closed, in the
+///   title's order.
+///
+/// Limitations: the copy memo (`LARP_COPY_MEMO`, off by default) is a
+/// thread's: a close clears the memo of the thread that runs it only, and
+/// another worker's entries for the list are left to the memo's own checks
+/// of stage sequence, frame and liveness (as for a list closed on another
+/// thread before). The counters kept per thread and summed every 256 adds
+/// (`crate::tablefill`, `crate::descriptor::stage::ways`, the copy and
+/// draw statistics) lag by what a worker has not summed. A list closed on
+/// a worker gives its allocator back when the worker closes it: the title
+/// thread's next list may open on another allocator meanwhile (more
+/// allocators a frame, none shared). A bind reads title memory (descriptor
+/// tables, the bytes a HUD check reads) when it runs, later than the call:
+/// as the card would read it, not as the title's call saw it.
 mod workers {
     use super::{List, This};
     use std::collections::VecDeque;
@@ -283,10 +376,16 @@ mod workers {
 /// With workers, waits for one running the list's queue.
 #[track_caller]
 pub(crate) fn drain(this: This) {
-    if this.is_null() || !crate::perf_flags::defer_record() {
+    drain_as(Defer::now(), this);
+}
+
+/// [`drain`] in `mode`.
+#[track_caller]
+fn drain_as(mode: Defer, this: This) {
+    if this.is_null() || mode == Defer::Off {
         return;
     }
-    if crate::perf_flags::defer_worker() {
+    if mode == Defer::Worker {
         let started = std::time::Instant::now();
         if let Some((blocked, ran)) = run_queue(this, true) {
             syncs::note(std::panic::Location::caller(), blocked, ran, started.elapsed());
@@ -2416,10 +2515,16 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_state, with_state_now};
     use crate::draw::{IndexView, VertexView};
+    use crate::perf_flags::defer_record;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    // A call whose arguments are the title's memory (arrays, views) copies
+    // them for its queued command only with `LARP_DEFER_RECORD`; off, it
+    // records them as they are, at once (`with_state_now`), as before,
+    // with nothing copied.
 
     /// `count` items at `items`, or none.
     fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
@@ -2440,10 +2545,16 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
+        if !defer_record() {
+            return with_state_now(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        }
         let viewports = items(viewports, count).to_vec();
         with_state(this, move |list, s| s.set_viewports(list, &viewports));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        if !defer_record() {
+            return with_state_now(this, |list, s| s.set_scissors(list, items(rects, count)));
+        }
         let rects = items(rects, count).to_vec();
         with_state(this, move |list, s| s.set_scissors(list, &rects));
     }
@@ -2462,22 +2573,30 @@ mod state {
         with_state(this, move |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        if !defer_record() {
+            return with_state_now(this, |_, s| s.set_heaps(items(heaps, count)));
+        }
         let heaps = super::Carried(items(heaps, count).to_vec());
         with_state(this, move |_, s| s.set_heaps(&heaps.take()));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        // The thread's fill note, taken as the title binds (a queued
-        // command may run after the thread's next fill).
-        let noted = crate::tablefill::noted(handle);
-        with_state(this, move |_, s| s.set_table(true, slot, handle, noted));
+        table(this, true, slot, handle);
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
+        table(this, false, slot, handle);
+    }
+    fn table(this: This, compute: bool, slot: u32, handle: u64) {
+        if !defer_record() {
+            // (The note taken only with a host list to bind on, as before.)
+            return with_state_now(this, |_, s| s.set_table(compute, slot, handle, crate::tablefill::noted(handle)));
+        }
         // The thread's fill note, taken as the title binds (a queued
-        // command may run after the thread's next fill).
+        // command may run after the thread's next fill, or on another
+        // thread: the note is the title thread's, `crate::tablefill`).
         let noted = crate::tablefill::noted(handle);
-        with_state(this, move |_, s| s.set_table(false, slot, handle, noted));
+        with_state(this, move |_, s| s.set_table(compute, slot, handle, noted));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state(this, move |_, s| s.set_constants(true, slot, &[value], offset));
@@ -2498,6 +2617,9 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        if !defer_record() {
+            return with_state_now(this, |_, s| s.set_constants(true, slot, items(values, count), offset));
+        }
         let values = items(values, count).to_vec();
         with_state(this, move |_, s| s.set_constants(true, slot, &values, offset));
     }
@@ -2509,6 +2631,9 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        if !defer_record() {
+            return with_state_now(this, |_, s| s.set_constants(false, slot, items(values, count), offset));
+        }
         let values = items(values, count).to_vec();
         with_state(this, move |_, s| s.set_constants(false, slot, &values, offset));
     }
@@ -2576,6 +2701,15 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
+        if !defer_record() {
+            return with_state_now(this, |_, s| {
+                if views.is_null() {
+                    s.clear_vertex_buffers(start, count);
+                } else {
+                    s.set_vertex_buffers(start, items(views, count));
+                }
+            });
+        }
         let views = (!views.is_null()).then(|| items(views, count).to_vec());
         with_state(this, move |_, s| match &views {
             None => s.clear_vertex_buffers(start, count),
@@ -2626,8 +2760,17 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        if !defer_record() {
+            return with_state_now(this, |list, s| s.set_targets(list, handles, depth));
+        }
+        // The views the handles name are read now: the title may write
+        // those descriptors again once the call returns
+        // (`State::set_targets_read`).
+        let mut views = Vec::with_capacity(handles.len());
+        crate::draw::target_records(handles, &mut views);
+        let depth_view = crate::descriptor::dsv_record(depth);
         let handles = handles.to_vec();
-        with_state(this, move |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, move |list, s| s.set_targets_read(list, &handles, depth, &views, depth_view));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2738,6 +2881,11 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        if host_list_raw(this).is_none() {
+            // No host list to run on: dropped, as before the queue.
+            indirect_dropped(signature, stride, max, Some(address), counted);
+            return;
+        }
         with_state(this, move |list, s| {
             let ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -3569,5 +3717,153 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+/// `LARP_DEFER_RECORD`: the title's commands queued on their list and run
+/// at once, lazily or by the workers give the host list the commands, in
+/// the order, that recording each at once gives; commands queued and
+/// commands recorded on the host list directly by the title's thread (a
+/// legacy barrier, a PIX marker: after a drain) keep the title's order.
+#[cfg(test)]
+mod defer_tests {
+    use super::*;
+    use crate::host::pix_test_support::{MockListLog, MockListPixOp, mock_host_list};
+
+    /// A title list over a mock host list, never freed: a worker may still
+    /// let go of its reference after the test's last drain.
+    fn leaked_list() -> (This, MockListLog) {
+        let (host, log) = mock_host_list();
+        let list = Box::leak(Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            queued: Default::default(),
+            scheduled: Default::default(),
+            host: Some(host),
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+        }));
+        let this: This = std::ptr::from_mut::<List>(list).cast();
+        // The title's reference (a worker takes one of its own).
+        crate::object::add_ref(this);
+        (this, log)
+    }
+
+    /// Command `i` of the title's on `this`, as `mode` records it: through
+    /// the queue (a state command and a marker, an event), or on the host
+    /// list directly after a drain, as the title's thread records what does
+    /// not go through the queue.
+    fn command(mode: Defer, this: This, i: usize) {
+        let queued = |f: Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>| {
+            if mode == Defer::Off {
+                with_state_now(this, f);
+            } else {
+                queue_op(mode, this, f);
+            }
+        };
+        match i % 5 {
+            0 => queued(Box::new(move |h, _| h.pix_begin_event(&format!("queued {i}")))),
+            1 => queued(Box::new(move |h, s| {
+                s.set_quad_mask(i as u64);
+                s.set_constants(i % 2 == 0, 0, &[i as u32; 4], 0);
+                h.pix_set_marker(&format!("queued {i}"));
+            })),
+            2 => {
+                drain_as(mode, this);
+                host_list_raw(this).unwrap().pix_set_marker(&format!("direct {i}"));
+            }
+            3 => queued(Box::new(|h, _| h.pix_end_event())),
+            _ => queued(Box::new(move |_, s| s.upload_block(0x1000 * i as u64, 256))),
+        }
+    }
+
+    /// The host list's commands of a recording of `n` commands in `mode`,
+    /// closed through the queue (`close` with workers) and drained (the
+    /// submission's `detach`).
+    fn recorded(mode: Defer, n: usize) -> Vec<MockListPixOp> {
+        let (this, log) = leaked_list();
+        for i in 0..n {
+            command(mode, this, i);
+        }
+        if mode == Defer::Off {
+            with_state_now(this, |h, _| h.close());
+        } else {
+            queue_op(mode, this, |h, _| h.close());
+        }
+        drain_as(mode, this);
+        log.assert_no_failures();
+        // SAFETY: one of the lists made above.
+        assert!(unsafe { &*this.cast::<List>() }.queued.lock().unwrap().is_empty());
+        let ops = log.ops.lock().unwrap().clone();
+        ops
+    }
+
+    #[test]
+    fn queued_lazy_and_worker_recording_give_the_commands_of_recording_at_once() {
+        let want = recorded(Defer::Off, 400);
+        assert_eq!(want.last(), Some(&MockListPixOp::Close));
+        assert!(want.len() > 300, "{}", want.len());
+        for mode in [Defer::AtOnce, Defer::Lazy, Defer::Worker] {
+            for round in 0..if mode == Defer::Worker { 25 } else { 2 } {
+                assert_eq!(recorded(mode, 400), want, "{mode:?} round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn workers_keep_each_lists_order_with_several_lists_recorded_at_once() {
+        let lists: Vec<(This, MockListLog)> = (0..6).map(|_| leaked_list()).collect();
+        // Interleaved: the workers take the lists in turns while the test
+        // thread queues on others and drains some itself.
+        for i in 0..300 {
+            for (k, &(this, _)) in lists.iter().enumerate() {
+                command(Defer::Worker, this, i + k);
+            }
+        }
+        // The closes, queued last, are left to the workers: the test thread
+        // waits for each queue to be taken before it drains (no command of
+        // the test's runs them), and each close says where it ran.
+        let closed_on: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        for &(this, _) in &lists {
+            let closed_on = closed_on.clone();
+            queue_op(Defer::Worker, this, move |h, _| {
+                closed_on.lock().unwrap().push(std::thread::current().name().unwrap_or("").to_owned());
+                h.close();
+            });
+        }
+        let started = std::time::Instant::now();
+        for &(this, _) in &lists {
+            // SAFETY: one of the lists made above.
+            let list = unsafe { &*this.cast::<List>() };
+            while !list.queued.lock().unwrap().is_empty() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20), "the workers ran no queue");
+                std::thread::yield_now();
+            }
+        }
+        for (k, (this, log)) in lists.iter().enumerate() {
+            drain_as(Defer::Worker, *this);
+            log.assert_no_failures();
+            let (once, once_log) = leaked_list();
+            for i in 0..300 {
+                command(Defer::Off, once, i + k);
+            }
+            with_state_now(once, |h, _| h.close());
+            assert_eq!(*log.ops.lock().unwrap(), *once_log.ops.lock().unwrap(), "list {k}");
+        }
+        let closed_on = closed_on.lock().unwrap();
+        assert_eq!(closed_on.len(), lists.len());
+        assert!(closed_on.iter().all(|n| n.starts_with("larp: list worker")), "{closed_on:?}");
     }
 }

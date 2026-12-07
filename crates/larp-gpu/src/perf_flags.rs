@@ -290,7 +290,7 @@ pub(crate) fn opt_coalesce_sends() -> bool {
 /// `3`/`worker`: it runs on a pool of workers (`LARP_DEFER_WORKERS`, 4 by
 /// default). Off (unset or any other value): every command is recorded on
 /// the title's thread as it is called, exactly as before.
-fn defer_mode() -> u8 {
+pub(crate) fn defer_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = defer_mode_of(std::env::var("LARP_DEFER_RECORD").ok().as_deref());
@@ -317,11 +317,6 @@ fn defer_mode_of(value: Option<&str>) -> u8 {
 #[inline]
 pub(crate) fn defer_record() -> bool {
     defer_mode() != 0
-}
-
-#[inline]
-pub(crate) fn defer_lazy() -> bool {
-    defer_mode() == 2
 }
 
 /// `worker`: the queues run on workers of their own (`crate::list`); the
