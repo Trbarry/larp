@@ -2657,9 +2657,139 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Replaces the five hot-path `clzero` state-reset loops at `+0x04e8_aa70`
+/// (build 1.0.2.1) with a single `rep stosb` across `[rax & -64, +0x7400)`, and
+/// replaces the unaligned `monitorx` at `+0x04fb_0bd7` (`align = 7`, which
+/// crosses an 8-byte word and cannot be swapped atomically after threads
+/// start) with a 3-byte NOP on CPUs lacking those extensions.
+///
+/// Honors `LARP_PATCH_CLZERO=0` and `LARP_PATCH_WAITS=0`. On unsupported or
+/// modified binaries whose bytes differ, both checks fail safely and fall back
+/// to `larp-loader::console_insn` dynamic patching on first fault. Call before
+/// any title thread runs.
+pub fn console_insn_fast_paths(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if larp_loader::patches_clzero() && !host_has_clzero() {
+        let at = base + STATE_RESET_RVA;
+        let replacement = state_reset_replacement();
+        // SAFETY: verified retail build hash and exact 140-byte loop sequence
+        // before any title thread starts.
+        match unsafe { larp_loader::patch(at, &EXPECTED_STATE_RESET, &replacement) } {
+            Ok(()) => tracing::info!("hook: replaced state-reset clzero loops with rep stosb"),
+            Err(e) => tracing::warn!("hook: state-reset clzero loops not patched: {e}"),
+        }
+    }
+    if larp_loader::patches_waits() && !host_has_monitorx() {
+        let at = base + UNALIGNED_MONITORX_RVA;
+        // SAFETY: verified retail build hash and exact 10-byte `monitorx` site
+        // before any title thread starts; only the leading 3 bytes change.
+        match unsafe { larp_loader::patch(at, &EXPECTED_UNALIGNED_MONITORX, &PATCHED_UNALIGNED_MONITORX) } {
+            Ok(()) => tracing::info!("hook: replaced unaligned monitorx wait site"),
+            Err(e) => tracing::warn!("hook: unaligned monitorx not patched: {e}"),
+        }
+    }
+}
+
+const STATE_RESET_RVA: usize = 0x04e8_aa70;
+const STATE_RESET_LEN: usize = 140;
+const UNALIGNED_MONITORX_RVA: usize = 0x04fb_0bd7;
+
+/// Five consecutive `clzero` loops from `+0x04e8_aa70` to `+0x04e8_aafc` in
+/// retail build 1.0.2.1 (`0x3980 + 0x1b80 + 0x0cc0 + 0x0ec0 + 0x0380 = 0x7400` bytes).
+#[rustfmt::skip]
+const EXPECTED_STATE_RESET: [u8; STATE_RESET_LEN] = [
+    0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, 0x4c, 0x89, 0xd0, 0x49,
+    0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, 0x4c, 0x89, 0xc8, 0x49,
+    0x81, 0xc1, 0xc0, 0x0c, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xc8, 0x72, 0xf4, 0x4c, 0x89, 0xc0, 0x49,
+    0x81, 0xc0, 0xc0, 0x0e, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xc0, 0x72, 0xf4, 0x48, 0x89, 0xd0, 0x48,
+    0x81, 0xc2, 0x80, 0x03, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4,
+];
+
+/// Stack-preserving `rep stosb` sequence replacing [`EXPECTED_STATE_RESET`]
+/// without clobbering `r8`/`r9`/`rdi`/`rcx`, jumping to `+0x04e8_aafc` (`+0x8c`).
+#[rustfmt::skip]
+const STATE_RESET_CODE: [u8; 23] = [
+    0x57,                         // push rdi
+    0x51,                         // push rcx
+    0x48, 0x89, 0xc7,             // mov rdi, rax
+    0x48, 0x83, 0xe7, 0xc0,       // and rdi, -64
+    0xb9, 0x00, 0x74, 0x00, 0x00, // mov ecx, 7400h
+    0x31, 0xc0,                   // xor eax, eax
+    0xfc,                         // cld
+    0xf3, 0xaa,                   // rep stosb
+    0x59,                         // pop rcx
+    0x5f,                         // pop rdi
+    0xeb, 0x75,                   // jmp short +0x75 (to +0x8c)
+];
+
+const fn state_reset_replacement() -> [u8; STATE_RESET_LEN] {
+    let mut out = [0xccu8; STATE_RESET_LEN];
+    let mut i = 0;
+    while i < STATE_RESET_CODE.len() {
+        out[i] = STATE_RESET_CODE[i];
+        i += 1;
+    }
+    out
+}
+
+/// Exact bytes at `+0x04fb_0bd7` (`monitorx; mov rdx, [rdi]; cmp rdx, -1`),
+/// verified in full before replacing the leading 3-byte `monitorx` with `nop3`.
+#[rustfmt::skip]
+const EXPECTED_UNALIGNED_MONITORX: [u8; 10] = [
+    0x0f, 0x01, 0xfa,             // monitorx
+    0x48, 0x8b, 0x17,             // mov rdx, [rdi]
+    0x48, 0x83, 0xfa, 0xff,       // cmp rdx, -1
+];
+
+#[rustfmt::skip]
+const PATCHED_UNALIGNED_MONITORX: [u8; 10] = [
+    0x0f, 0x1f, 0x00,             // nop dword ptr [rax]
+    0x48, 0x8b, 0x17,             // mov rdx, [rdi]
+    0x48, 0x83, 0xfa, 0xff,       // cmp rdx, -1
+];
+
+fn host_has_clzero() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID extended leaves `0x8000_0000` / `0x8000_0008` are safe on all x86-64 CPUs.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008
+                && (std::arch::x86_64::__cpuid(0x8000_0008).ebx & 1) != 0
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn host_has_monitorx() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID extended leaves `0x8000_0000` / `0x8000_0001` are safe on all x86-64 CPUs;
+        // ECX bit 29 reports AMD `MWAITX` (`monitorx` / `mwaitx`).
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+                && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29)) != 0
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::*;
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
@@ -2679,5 +2809,91 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn state_reset_patch_decodes_and_targets_post_loop_offset() {
+        use iced_x86::{Code, Decoder, DecoderError, DecoderOptions};
+        let mut decoder = Decoder::with_ip(64, &STATE_RESET_CODE, 0x1000, DecoderOptions::NONE);
+        let mut last = iced_x86::Instruction::default();
+        while decoder.can_decode() {
+            last = decoder.decode();
+            assert_eq!(decoder.last_error(), DecoderError::None);
+        }
+        assert_eq!(last.code(), Code::Jmp_rel8_64);
+        assert_eq!(last.near_branch_target(), 0x1000 + STATE_RESET_LEN as u64);
+
+        let mut monitorx_dec = Decoder::with_ip(64, &PATCHED_UNALIGNED_MONITORX, 0x2000, DecoderOptions::NONE);
+        let first = monitorx_dec.decode();
+        assert_eq!(monitorx_dec.last_error(), DecoderError::None);
+        assert_eq!(first.code(), Code::Nop_rm32);
+        assert_eq!(first.len(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_reset_patch_executes_live_and_preserves_caller_regs() {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // Wrapper on executable page (calling convention: `rcx` = struct base):
+        //   Save caller rdi/r8/r9 (Win64 non-volatile rdi, plus sentinel test for r8/r9):
+        //   mov [rsp+8], rdi? Instead place wrapper:
+        //   0..3:   lea rax, [rcx + 0x40]   (48 8d 41 40)
+        //   4..14:  mov r8,  0x1122334455667788 (49 b8 ...)
+        //   14..24: mov r9,  0x8877665544332211 (49 b9 ...)
+        //   24..164: `state_reset_replacement()` (140 bytes; jumps to offset 164)
+        //   164..:  check rdi, rcx, r8, r9 preserved? Just copy state_reset bytes followed by
+        //           `mov rax, r8; xor rax, r9; xor rax, rcx` and `ret`!
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as *mut u8;
+        assert!(!page.is_null());
+
+        #[repr(align(64))]
+        struct Buf([u8; 0x7500]);
+        let mut buf = Buf([0xAAu8; 0x7500]);
+
+        let mut wrapper = Vec::with_capacity(200);
+        // Save rdi (`push rdi` -> check restored rdi equals sentinel `0x5566_7788_99AA_BBCC`).
+        wrapper.push(0x57); // push rdi
+        wrapper.extend([0x48, 0xbf]);
+        wrapper.extend(0x5566_7788_99AA_BBCCu64.to_le_bytes()); // mov rdi, sentinel
+        wrapper.extend([0x49, 0xb8]);
+        wrapper.extend(0x1122_3344_5566_7788u64.to_le_bytes()); // mov r8, sentinel
+        wrapper.extend([0x49, 0xb9]);
+        wrapper.extend(0x8877_6655_4433_2211u64.to_le_bytes()); // mov r9, sentinel
+        wrapper.extend([0x48, 0x8d, 0x41, 0x40]); // lea rax, [rcx + 0x40]
+        wrapper.extend(state_reset_replacement()); // 140 bytes, jmp short lands immediately after
+        // Epilogue landed at by `jmp short +0x75`: verify sentinel integrity via `rax`.
+        // rax = (r8 == sent) && (r9 == sent) && (rdi == sent) -> compute xor diffs OR'd together!
+        wrapper.extend([0x49, 0xba]);
+        wrapper.extend(0x1122_3344_5566_7788u64.to_le_bytes()); // mov r10, sent_r8
+        wrapper.extend([0x4d, 0x31, 0xd0]); // xor r8, r10
+        wrapper.extend([0x49, 0xba]);
+        wrapper.extend(0x8877_6655_4433_2211u64.to_le_bytes()); // mov r10, sent_r9
+        wrapper.extend([0x4d, 0x31, 0xd1]); // xor r9, r10
+        wrapper.extend([0x49, 0xba]);
+        wrapper.extend(0x5566_7788_99AA_BBCCu64.to_le_bytes()); // mov r10, sent_rdi
+        wrapper.extend([0x4c, 0x31, 0xd7]); // xor rdi, r10
+        wrapper.extend([0x4c, 0x89, 0xc0]); // mov rax, r8
+        wrapper.extend([0x4c, 0x09, 0xc8]); // or rax, r9
+        wrapper.extend([0x48, 0x09, 0xf8]); // or rax, rdi
+        wrapper.push(0x5f); // pop rdi
+        wrapper.push(0xc3); // ret
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(wrapper.as_ptr(), page, wrapper.len());
+            FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), page as *const _, wrapper.len());
+        }
+        let f: extern "C" fn(*mut u8) -> u64 = unsafe { std::mem::transmute(page) };
+        let diff = f(buf.0.as_mut_ptr());
+        assert_eq!(diff, 0, "state_reset patch altered r8, r9, or rdi");
+        assert!(buf.0[..0x40].iter().all(|&b| b == 0xAA), "head guard untouched");
+        assert!(buf.0[0x40..0x7440].iter().all(|&b| b == 0), "0x7400 bytes zeroed");
+        assert!(buf.0[0x7440..].iter().all(|&b| b == 0xAA), "tail guard untouched");
+
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
 }
