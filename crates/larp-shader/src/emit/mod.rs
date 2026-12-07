@@ -174,6 +174,19 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// `LARP_NATIVE_F16_RNE=1`: an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
+/// `rtz`: about 42 integer operations on the bits) takes about 18 operations with the native
+/// half type (SM 6.2; the module already says SM 6.6): the f32 adder rounds the value to the half
+/// grid and `fptrunc float to half` (exact then) gives the bits (`f16_bits_native_rne`). A bare
+/// `fptrunc` is not used: AMD's driver rounds it toward zero. The shader then declares
+/// LowPrecisionPresent and UseNativeLowPrecision (`SFI0` 0x40000), only if a half or i16 is left
+/// in it after the clean-up. Off by default.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn native_f16_rne() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -188,15 +201,55 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   1024 drops or narrows the zero guard of a `v_mul_legacy_f32` where
+///   float intervals prove it changes no bit (port of #1511).
+///   2048 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads and folds `UMin` clamps a bound already meets
+///   (port of #1509).
+///   Every default pass but one: `0xc7f` without that bit (`0x87f` without
+///   1024, `0x47f` without 2048).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
+///
+/// `LARP_SHADER_OPT_LICM` opts into the experimental optimizer passes
+/// (`OPT_IN`) separately so regressions can be isolated without disabling
+/// `LARP_SHADER_OPT`:
+/// - unset, `0`, `false`, `off`: disabled (default).
+/// - `1`, `true`, `on`, `all`: all opt-in passes (128 LICM, 256 barrier
+///   elimination, 512 handle hoisting).
+/// - a number (decimal or `0x` hex): those opt-in pass bits only.
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(p) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return p;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref())
+            | parse_shader_opt_licm(std::env::var("LARP_SHADER_OPT_LICM").ok().as_deref())
+    })
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
+}
+
+/// `LARP_SHADER_OPT`'s value; every default pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
@@ -206,6 +259,33 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+}
+
+/// `LARP_SHADER_OPT_LICM`'s value; opt-in `LICM | BARRIERS | HOIST` passes
+/// (off by default when unset, `0`, `false`, `off`, or unreadable).
+fn parse_shader_opt_licm(value: Option<&str>) -> u32 {
+    let Some(raw) = value.map(str::trim) else {
+        return 0;
+    };
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("0")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("off")
+    {
+        return 0;
+    }
+    if raw.eq_ignore_ascii_case("1")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("all")
+    {
+        return bitcode::opt::OPT_IN;
+    }
+    let parsed = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => raw.parse().ok(),
+    };
+    parsed.map_or(0, |n| n & bitcode::opt::OPT_IN)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1223,4 +1303,31 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_opt_licm_defaults_off_and_gates_opt_in_passes() {
+        use super::bitcode::opt::{ALL, BARRIERS, HOIST, LICM, OPT_IN};
+
+        assert_eq!(parse_shader_opt(None) & OPT_IN, 0);
+        assert_eq!(parse_shader_opt(Some("0xffff")), ALL);
+        assert_eq!(parse_shader_opt_licm(None), 0);
+        assert_eq!(parse_shader_opt_licm(Some("")), 0);
+        assert_eq!(parse_shader_opt_licm(Some("0")), 0);
+        assert_eq!(parse_shader_opt_licm(Some("false")), 0);
+        assert_eq!(parse_shader_opt_licm(Some("off")), 0);
+        assert_eq!(parse_shader_opt_licm(Some("1")), OPT_IN);
+        assert_eq!(parse_shader_opt_licm(Some("true")), OPT_IN);
+        assert_eq!(parse_shader_opt_licm(Some("ON")), OPT_IN);
+        assert_eq!(parse_shader_opt_licm(Some("all")), OPT_IN);
+        assert_eq!(parse_shader_opt_licm(Some("128")), LICM);
+        assert_eq!(parse_shader_opt_licm(Some("0x100")), BARRIERS);
+        assert_eq!(parse_shader_opt_licm(Some("0x380")), LICM | BARRIERS | HOIST);
+        assert_eq!(parse_shader_opt_licm(Some("0x18f")), LICM | BARRIERS);
+        assert_eq!(parse_shader_opt_licm(Some("invalid")), 0);
+    }
 }

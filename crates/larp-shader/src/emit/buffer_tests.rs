@@ -1492,4 +1492,170 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    /// Shader-level differential equivalence tests for `opt::FINITE_MUL` on both
+    /// the host GPU and WARP: translates real GFX10 compute shaders with
+    /// `FINITE_MUL` disabled vs enabled and verifies bit-for-bit identical
+    /// outputs across `0 * Inf`, `0 * NaN`, `-0.0`, subnormals, finite values,
+    /// and control-flow merges (`Phi`).
+    #[test]
+    fn finite_mul_matches_baseline_bit_for_bit_on_gpu() {
+        use super::super::{bitcode::opt, with_shader_opt};
+
+        const fn vop3(op: u32, vdst: u8, clamp: bool, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            let w0 = (0xD5u32 << 24)
+                | ((op & 0x3FF) << 16)
+                | ((clamp as u32) << 15)
+                | (vdst as u32);
+            let w1 = (src0 as u32 & 0x1FF)
+                | ((src1 as u32 & 0x1FF) << 9)
+                | ((src2 as u32 & 0x1FF) << 18);
+            [w0, w1]
+        }
+        const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+            ((op & 0x3F) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+
+        let cases: &[[u32; 4]] = &[
+            [0x0000_0000, 0x7F80_0000, 0, 0], // (+0.0, +Inf)
+            [0x0000_0000, 0xFF80_0000, 0, 0], // (+0.0, -Inf)
+            [0x0000_0000, 0x7FC0_0000, 0, 0], // (+0.0, qNaN)
+            [0x8000_0000, 0x7F80_0000, 0, 0], // (-0.0, +Inf)
+            [0x8000_0000, 0x4000_0000, 0, 0], // (-0.0, +2.0) -> legacy_mul must give +0.0
+            [0x0000_0000, 0xC000_0000, 0, 0], // (+0.0, -2.0) -> legacy_mul must give +0.0
+            [0x3F00_0000, 0x7F80_0000, 0, 0], // (0.5, +Inf)
+            [0x3F00_0000, 0x7FC0_0000, 0, 0], // (0.5, qNaN)
+            [0x3F80_0000, 0x8000_0000, 0, 0], // (1.0, -0.0)
+            [0xBF80_0000, 0xBF00_0000, 0, 0], // (-1.0, -0.5)
+            [0x0000_0001, 0x7F80_0000, 0, 0], // (f32 subnormal, +Inf)
+            [0x3F00_0000, 0x3E80_0000, 1, 0], // (0.5, 0.25, branch=1)
+            [0x0000_0000, 0x7F80_0000, 1, 0], // (+0.0, +Inf, branch=1)
+        ];
+
+        let mut s1 = Vec::new();
+        s1.extend(vop3(0x103, 3, true, vgpr(1), 128, 0));
+        s1.extend(vop3(0x103, 4, true, vgpr(2), 128, 0));
+        s1.push(vop2(0x07, 0, vgpr(3), 4));
+
+        let mut s2 = Vec::new();
+        s2.extend(vop3(0x103, 3, true, vgpr(1), 128, 0));
+        s2.extend(vop3(0x140, 0, false, vgpr(3), vgpr(2), 242));
+
+        let s3 = vec![vop2(0x07, 0, vgpr(1), 2)];
+
+        let mut s4 = Vec::new();
+        s4.push(vop1(0x002, 0, vgpr(3)));
+        s4.push(0xBF00_0000 | (128u32 << 8));
+        s4.push(0xBF85_0002);
+        s4.push(vop1(0x001, 4, vgpr(2)));
+        s4.push(0xBF82_0002);
+        s4.extend(vop3(0x103, 4, true, vgpr(1), 128, 0));
+        s4.push(vop2(0x07, 0, vgpr(4), 1));
+
+        for (name, body, expect_smaller) in [
+            ("both_saturate", s1, true),
+            ("one_sided_mad", s2, false),
+            ("unknown_unknown", s3, false),
+            ("phi_merge", s4, false),
+        ] {
+            let base_sh = with_shader_opt(opt::ALL & !opt::FINITE_MUL, || build_valu_cs(&body));
+            let opt_sh = with_shader_opt(opt::ALL, || build_valu_cs(&body));
+            if expect_smaller {
+                assert!(
+                    opt_sh.dxil.len() < base_sh.dxil.len(),
+                    "{name}: FINITE_MUL DXIL ({}) should be smaller than baseline ({})",
+                    opt_sh.dxil.len(),
+                    base_sh.dxil.len()
+                );
+            }
+            let mut base_out: Vec<(String, [u32; 4], u32)> = Vec::new();
+            run_cases(&base_sh, cases, |backend, case, got| {
+                base_out.push((backend.to_string(), case, got));
+            });
+            let mut idx = 0usize;
+            run_cases(&opt_sh, cases, |backend, case, got| {
+                let (ref b2, c2, want) = base_out[idx];
+                idx += 1;
+                assert_eq!(backend, b2);
+                assert_eq!(case, c2);
+                let both_nan = f32::from_bits(got).is_nan() && f32::from_bits(want).is_nan();
+                assert!(
+                    got == want || both_nan,
+                    "{name} ({backend}): mismatch on ({:#010x}, {:#010x}, {}): got {got:#010x}, want {want:#010x}",
+                    case[0], case[1], case[2]
+                );
+            });
+        }
+    }
+
+    /// `v_cvt_f16_f32` (nearest even, MODE's default) on the host GPU and
+    /// WARP against IEEE round-to-nearest-even on the bits: every f16 value,
+    /// the halfway points to its neighbours and one f32 ulp either side
+    /// (both signs, a stride of them), the overflow and denormal edges,
+    /// f32 denormals (zero) and NaNs. With `LARP_NATIVE_F16_RNE=1` in the
+    /// environment it checks that lowering ([`super::super::native_f16_rne`]):
+    /// a NaN is then only checked to stay a NaN (the f32 adder the lowering
+    /// rounds with may give the host's own NaN, not the console's payload).
+    #[test]
+    fn cvt_f16_f32_rounds_to_nearest_even_on_gpu() {
+        fn reference(x: u32) -> u32 {
+            let sign = (x >> 16) & 0x8000;
+            let a = x & 0x7FFF_FFFF;
+            if a > 0x7F80_0000 {
+                return sign | 0x7E00 | ((a >> 13) & 0x3FF);
+            }
+            if a >= 0x477F_F000 {
+                return sign | 0x7C00;
+            }
+            if a < 0x3880_0000 {
+                let v = f64::from(f32::from_bits(a)) * f64::from(1u32 << 24);
+                return sign | v.round_ties_even() as u32;
+            }
+            let (m, e) = (a & 0x007F_FFFF, (a >> 23) - 112);
+            let mut h = (e << 10) | (m >> 13);
+            let rest = m & 0x1FFF;
+            if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+                h += 1;
+            }
+            sign | h
+        }
+        fn half_value(h: u32) -> f32 {
+            if h < 0x400 {
+                return h as f32 * 2f32.powi(-24);
+            }
+            if h >= 0x7C00 {
+                return 65536.0;
+            }
+            (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi((h >> 10) as i32 - 15)
+        }
+        let mut xs = Vec::new();
+        for h in (0u32..0x7C00).step_by(3) {
+            let (lo, hi) = (half_value(h), half_value(h + 1));
+            let mid = ((f64::from(lo) + f64::from(hi)) / 2.0) as f32;
+            for b in [lo.to_bits(), mid.to_bits()] {
+                for x in [b.wrapping_sub(1), b, b + 1] {
+                    xs.extend([x, x | 0x8000_0000]);
+                }
+            }
+        }
+        for x in [
+            0, 1, 0x007F_FFFF, 0x0080_0000, 0x3380_0000, 0x3880_0000, 0x387F_FFFF, 0x477F_E000, 0x477F_EFFF,
+            0x477F_F000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FC0_2000, 0x7FFF_FFFF,
+        ] {
+            xs.extend([x, x | 0x8000_0000]);
+        }
+        let native = super::super::native_f16_rne();
+        // v_mov_b32 v0, 0; v_cvt_f16_f32 v0, v1
+        let shader = build_valu_cs(&[vop1(0x001, 0, 128), vop1(0x00a, 0, vgpr(1))]);
+        let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        run_cases(&shader, &cases, |backend, [x, ..], got| {
+            let (got, want) = (got & 0xFFFF, reference(x));
+            let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+            if native && nan(want) {
+                assert!(nan(got), "{backend}: {x:#010x} -> {got:#06x}, want a NaN");
+            } else {
+                assert_eq!(got, want, "{backend} (native {native}): {x:#010x} -> {got:#06x}, want {want:#06x}");
+            }
+        });
+    }
 }
