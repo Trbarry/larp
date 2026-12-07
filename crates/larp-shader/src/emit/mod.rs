@@ -188,6 +188,8 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   1024 drops or narrows the zero guard of a `v_mul_legacy_f32` where
+///   float intervals prove it changes no bit (port of #1511).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -200,11 +202,33 @@ pub fn loop_report() -> bool {
 ///   elimination, 512 handle hoisting).
 /// - a number (decimal or `0x` hex): those opt-in pass bits only.
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(p) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return p;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
         parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref())
             | parse_shader_opt_licm(std::env::var("LARP_SHADER_OPT_LICM").ok().as_deref())
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// `LARP_SHADER_OPT`'s value; every default pass when it is unset or
@@ -1255,7 +1279,7 @@ mod tests {
         use super::bitcode::opt::{ALL, BARRIERS, HOIST, LICM, OPT_IN};
 
         assert_eq!(parse_shader_opt(None) & OPT_IN, 0);
-        assert_eq!(parse_shader_opt(Some("0x3ff")), ALL);
+        assert_eq!(parse_shader_opt(Some("0xffff")), ALL);
         assert_eq!(parse_shader_opt_licm(None), 0);
         assert_eq!(parse_shader_opt_licm(Some("")), 0);
         assert_eq!(parse_shader_opt_licm(Some("0")), 0);
