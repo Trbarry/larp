@@ -284,9 +284,10 @@ impl Drop for Staged {
 /// Written only by the set's [`FrameSet::add`], each record before the
 /// view is pushed. One writer per set: its `Mine`, whose own mutex is held
 /// around every `add` ([`Mine::frame`]) and so orders them; the set's
-/// `inner` mutex is taken only after the record. Bounds and blocks are written `SeqCst`, against [`changed`]'s
-/// `SEQ` stamp then [`RangeFilter::may_meet`], as `FRAMED_FROM`/`FRAMED_TO`
-/// are ([`Mine::frame`]).
+/// `inner` mutex is taken only after the record. Bounds and blocks are
+/// written `SeqCst`, against [`changed`]'s `SEQ` stamp then
+/// [`RangeFilter::may_meet`], as `FRAMED_FROM`/`FRAMED_TO` are
+/// ([`Mine::frame`]).
 struct RangeFilter {
     min: AtomicU64,
     max: AtomicU64,
