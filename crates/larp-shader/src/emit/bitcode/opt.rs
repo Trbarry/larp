@@ -3154,6 +3154,51 @@ impl Module {
             }
         }
 
+        /// The bound of the float whose bits `v`, a 32-bit integer, holds: an
+        /// integer constant, the integer view (`bitcast`) of a float already
+        /// bounded, or a join (`phi`, `select`) of those whose ways in are
+        /// all bounded already (not a loop's way back).
+        fn int_view_bound(m: &Module, bounds: &[FBound], computed: &[bool], v: V, depth: u32) -> FBound {
+            if m.int_bits(m.type_of(v)) != Some(32) || depth > 6 {
+                return FBound::UNKNOWN;
+            }
+            if let Some((32, k)) = m.int_k(v) {
+                return FBound::exact_bits(k as u32);
+            }
+            let V::Inst(i) = v else { return FBound::UNKNOWN };
+            if !computed[i as usize] {
+                return FBound::UNKNOWN;
+            }
+            match &m.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, f) => match *f {
+                    V::Inst(fi) if matches!(m.types.get(m.insts[fi as usize].ty.0 as usize), Some(TypeDef::Float)) => {
+                        bounds[fi as usize]
+                    }
+                    V::Const(c) => match m.consts.get(c as usize).map(|x| &x.1) {
+                        Some(Const::Float(bits)) => FBound::exact_bits(*bits),
+                        _ => FBound::UNKNOWN,
+                    },
+                    _ => FBound::UNKNOWN,
+                },
+                Op::Select(_, t, f) => int_view_bound(m, bounds, computed, *t, depth + 1)
+                    .join(int_view_bound(m, bounds, computed, *f, depth + 1)),
+                Op::Phi(inc) if !inc.is_empty() => {
+                    let mut acc: Option<FBound> = None;
+                    for &(w, _) in inc {
+                        if let V::Inst(wi) = w
+                            && !computed[wi as usize]
+                        {
+                            return FBound::UNKNOWN;
+                        }
+                        let wb = int_view_bound(m, bounds, computed, w, depth + 1);
+                        acc = Some(acc.map_or(wb, |a| a.join(wb)));
+                    }
+                    acc.unwrap_or(FBound::UNKNOWN)
+                }
+                _ => FBound::UNKNOWN,
+            }
+        }
+
         let tree = self.dominator_tree();
         let n_insts = self.insts.len();
         let mut bounds = vec![FBound::UNKNOWN; n_insts];
@@ -3333,6 +3378,10 @@ impl Module {
                 let ty = self.insts[i as usize].ty;
                 if is_float_ty(self, ty) {
                     let bnd = match &self.insts[i as usize].op {
+                        // A register read back as a float: the integer view of
+                        // floats (or integer constants), through the joins and
+                        // selects of the register's paths.
+                        Op::Cast(Cast::Bitcast, x) => int_view_bound(self, &bounds, &computed, *x, 0),
                         Op::Cast(Cast::UiToFp, x) => match self.int_bits(self.type_of(*x)) {
                             Some(bits) if bits <= 64 => {
                                 let hi = if bits == 64 {
@@ -5860,6 +5909,52 @@ mod tests {
             m.optimise(DEAD | FOLD | FINITE_MUL);
             assert_eq!(count_selects(&m), 1);
         }
+    }
+
+    #[test]
+    fn finite_mul_tracks_bounds_through_integer_views_of_registers() {
+        // A register merged as an i32 (`phi`) and read back as a float.
+        let build = |right_k: u32| -> Module {
+            let mut m = Module::default();
+            let f32t = m.float();
+            let i32t = m.int(32);
+            let i1t = m.int(1);
+            let void = m.void();
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let (entry, left, right, merge) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let cond_ty = m.func_ty(i1t, vec![]);
+            let cond_fn = m.function("cond", cond_ty, Some(Attr::ReadOnly), false);
+            let c = m.call(entry, cond_fn, vec![]);
+            let u0 = emit_unknown_f32(&mut m, entry, f32t, "u0");
+            let u1 = emit_unknown_f32(&mut m, entry, f32t, "u1");
+            m.blocks[entry].term = Some(Term::CondBr(c, left, right));
+            let vl = emit_unary_f32(&mut m, left, f32t, i32t, 7, u0);
+            let il = m.cast(left, Cast::Bitcast, vl, i32t);
+            m.blocks[left].term = Some(Term::Br(merge));
+            let ir = m.i32(right_k);
+            m.blocks[right].term = Some(Term::Br(merge));
+            let phi = m.phi(merge, i32t);
+            m.set_phi(phi, vec![(il, left), (ir, right)]);
+            let sel = m.select(merge, c, phi, ir);
+            let f = m.cast(merge, Cast::Bitcast, sel, f32t);
+            let s1 = emit_unary_f32(&mut m, merge, f32t, i32t, 7, u1);
+            let prod = emit_legacy_mul(&mut m, merge, f, s1);
+            emit_sink(&mut m, merge, f32t, prod);
+            m.blocks[merge].term = Some(Term::Ret);
+            m
+        };
+        let mut m = build(0.5f32.to_bits());
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_selects(&m), 1, "the register's select alone");
+        // -0.5 one way: -0.5 * +0 shows.
+        let mut m = build((-0.5f32).to_bits());
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_selects(&m), 2);
+        // An infinity one way: inf * 0.
+        let mut m = build(0x7F80_0000);
+        m.optimise(DEAD | FOLD | FINITE_MUL);
+        assert_eq!(count_selects(&m), 2);
     }
 
     #[test]
