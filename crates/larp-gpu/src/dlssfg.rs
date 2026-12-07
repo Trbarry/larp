@@ -1244,6 +1244,9 @@ struct Presenting {
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    /// The last [`RECENT`] steps, clamped, oldest first (for
+    /// [`smoothed_interval`]).
+    recent: VecDeque<Duration>,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1292,6 +1295,7 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            recent: VecDeque::with_capacity(RECENT),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -2057,10 +2061,12 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
         let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        if p.recent.len() == RECENT {
+            p.recent.pop_front();
+        }
+        p.recent.push_back(step);
+        p.interval = smoothed_interval(p.interval, step, &p.recent);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2377,6 +2383,39 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// The title steps the interval estimate looks back on with
+/// `LARP_FG_INTERVAL=median`.
+const RECENT: usize = 5;
+
+/// The title's frame interval the pictures are spaced by, after a new
+/// `step` (clamped; `recent` holds it last). By default half the last step
+/// and half the estimate before: one long frame does not double the next
+/// frame's steps, but every frame's jitter moves the spacing by half of
+/// it. `LARP_FG_INTERVAL=median`: the median of the last [`RECENT`] steps,
+/// which a capped, steady frame rate holds still and a single long or short
+/// frame does not move at all (a lasting change of rate is followed within
+/// three frames).
+fn smoothed_interval(before: Duration, step: Duration, recent: &VecDeque<Duration>) -> Duration {
+    static MEDIAN: OnceLock<bool> = OnceLock::new();
+    let median = *MEDIAN.get_or_init(|| {
+        let on = std::env::var("LARP_FG_INTERVAL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("median"));
+        tracing::info!(
+            on,
+            "perf: frame generation spaces pictures by the median of the title's last {RECENT} frame times \
+             (LARP_FG_INTERVAL=median), else by a half-and-half average"
+        );
+        on
+    });
+    if median { median_of(recent).unwrap_or(step) } else { (before + step) / 2 }
+}
+
+/// The median of `steps` (the upper middle of an even count).
+fn median_of(steps: &VecDeque<Duration>) -> Option<Duration> {
+    let mut sorted: Vec<Duration> = steps.iter().copied().collect();
+    sorted.sort_unstable();
+    sorted.get(sorted.len() / 2).copied()
+}
+
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
@@ -2653,7 +2692,17 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, anchor_wait_cap, clamp_step, median_of};
+
+    #[test]
+    fn the_median_ignores_one_spike_and_follows_a_lasting_change() {
+        let ms = |v: &[u64]| v.iter().map(|&m| Duration::from_millis(m)).collect::<std::collections::VecDeque<_>>();
+        assert_eq!(median_of(&ms(&[])), None);
+        assert_eq!(median_of(&ms(&[33, 33, 80, 33, 33])), Some(Duration::from_millis(33)));
+        assert_eq!(median_of(&ms(&[33, 33, 5, 33, 33])), Some(Duration::from_millis(33)));
+        assert_eq!(median_of(&ms(&[33, 33, 16, 16, 16])), Some(Duration::from_millis(16)));
+        assert_eq!(median_of(&ms(&[16, 33])), Some(Duration::from_millis(33)));
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
