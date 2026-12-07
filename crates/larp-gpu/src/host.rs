@@ -1120,10 +1120,25 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// The submission number an object let go of now is kept until: the last
+/// one started, or with the queue worker (`LARP_ASYNC_SUBMIT`,
+/// `crate::queue`) holding submissions not started yet, past those too
+/// (each of its queued operations may start two: its own lists and a part
+/// a queue held, released behind them). Above `finished` then even when
+/// nothing runs now.
+#[inline]
+pub(crate) fn safe_async_retire_target(started: u64, finished: u64, pending: u64) -> u64 {
+    if pending == 0 { started } else { started.max(finished).saturating_add(pending.saturating_mul(2)) }
+}
+
+/// Drops `object` once every submission running now (or queued on the
+/// queue worker, `larp-queue`) has finished: at once if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
+    let started = safe_async_retire_target(
+        STARTED.load(Ordering::Acquire),
+        FINISHED.load(Ordering::Acquire),
+        crate::queue::pending_async_work(),
+    );
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -1151,7 +1166,11 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let started = STARTED.load(Ordering::Acquire);
+    let started = safe_async_retire_target(
+        STARTED.load(Ordering::Acquire),
+        FINISHED.load(Ordering::Acquire),
+        crate::queue::pending_async_work(),
+    );
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -6210,6 +6229,16 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
 pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
+    }
+    // What the queue worker holds (`LARP_ASYNC_SUBMIT`) is sent first: the
+    // settle is of everything the title submitted before it (a blocking
+    // fence wait finds its queue's signal sent). Not for a memory value
+    // wait: that settle is made inside a pass over what queues hold, under
+    // `crate::queue`'s release lock, which a signal the worker sends may
+    // wait for; a value a queued submission writes is met once it has run
+    // and landed, and the landing looks at the queues again.
+    if why != WHY_VALUE {
+        crate::queue::flush_async_if_external();
     }
     let Some(host) = host() else {
         return;
@@ -16306,6 +16335,20 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn clone_step_shadow_returns_none_for_out_of_bounds() {
         assert!(clone_step_shadow(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn safe_async_retire_target_keeps_past_queued_work() {
+        // No queued work: the last started, as before.
+        assert_eq!(super::safe_async_retire_target(42, 42, 0), 42);
+        assert_eq!(super::safe_async_retire_target(45, 42, 0), 45);
+        // Queued work: strictly above what has finished, past each queued
+        // operation's submissions.
+        assert_eq!(super::safe_async_retire_target(0, 0, 1), 2);
+        assert_eq!(super::safe_async_retire_target(42, 42, 1), 44);
+        assert_eq!(super::safe_async_retire_target(45, 42, 3), 51);
+        assert_eq!(super::safe_async_retire_target(40, 42, 1), 44);
+        assert_eq!(super::safe_async_retire_target(u64::MAX - 1, 0, 2), u64::MAX);
     }
 }
 
