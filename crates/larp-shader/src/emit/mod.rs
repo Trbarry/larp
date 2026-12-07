@@ -190,6 +190,11 @@ pub fn loop_report() -> bool {
 ///   over the blocks above it.
 ///   1024 drops or narrows the zero guard of a `v_mul_legacy_f32` where
 ///   float intervals prove it changes no bit (port of #1511).
+///   2048 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads and folds `UMin` clamps a bound already meets
+///   (port of #1509).
+///   Every default pass but one: `0xc7f` without that bit (`0x87f` without
+///   1024, `0x47f` without 2048).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
