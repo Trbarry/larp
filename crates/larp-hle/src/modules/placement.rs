@@ -354,8 +354,9 @@ pub fn start() {
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
-    if masks.background.is_some() {
+    if let Some(mask) = masks.background {
         larp_gpu::on_background_thread(background_thread);
+        start_driver_threads(mask);
     }
 }
 
@@ -520,6 +521,144 @@ fn frame_thread() {
 pub fn background_thread() {
     let Some(mask) = bg_bound_to() else { return };
     bind_mask(current_thread(), mask, Side::Background);
+}
+
+/// perso 2026-12-07: whether the graphics driver's own background threads
+/// (`D3D Background Thread N`: the NVIDIA driver re-optimizing shaders,
+/// ~3 cores, all on P-cores in the profiles) are moved to the E-cores with
+/// EcoQoS and below-normal priority. `LARP_DRIVER_THREADS=free` (or `off`,
+/// `0`) leaves them where the driver put them.
+fn driver_threads_moved() -> bool {
+    let word = std::env::var("LARP_DRIVER_THREADS").unwrap_or_default().trim().to_ascii_lowercase();
+    !matches!(word.as_str(), "free" | "off" | "0")
+}
+
+/// The name the D3D12 runtime gives the driver's background threads.
+const DRIVER_THREAD_PREFIX: &str = "D3D Background Thread";
+
+/// `THREADENTRY32`.
+#[repr(C)]
+struct ThreadEntry {
+    size: u32,
+    usage: u32,
+    thread: u32,
+    process: u32,
+    base_priority: i32,
+    delta_priority: i32,
+    flags: u32,
+}
+
+/// Starts a thread on the E-cores that, every 3 s, moves this process's
+/// driver background threads to the E-cores ([`driver_threads_moved`]).
+/// The driver makes them lazily, so one pass at start-up would miss them.
+fn start_driver_threads(mask: usize) {
+    if !driver_threads_moved() {
+        tracing::info!("thread placement: LARP_DRIVER_THREADS=free; the driver's background threads are left as they are");
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-driver-threads".into()).spawn(move || {
+        background_thread();
+        let f = |name: &str| crate::host::function("kernel32.dll", name);
+        let (Some(snap), Some(first), Some(next), Some(open), Some(describe), Some(free), Some(close), Some(priority)) = (
+            f("CreateToolhelp32Snapshot"),
+            f("Thread32First"),
+            f("Thread32Next"),
+            f("OpenThread"),
+            f("GetThreadDescription"),
+            f("LocalFree"),
+            f("CloseHandle"),
+            f("SetThreadPriority"),
+        ) else {
+            tracing::info!("thread placement: the host lacks what finds threads by name; driver threads left as they are");
+            return;
+        };
+        // SAFETY: kernel32's exports, with these signatures.
+        let (snap, first, next, open, describe, free, close, priority) = unsafe {
+            (
+                std::mem::transmute::<usize, extern "system" fn(u32, u32) -> *mut c_void>(snap),
+                std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32>(first),
+                std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32>(next),
+                std::mem::transmute::<usize, extern "system" fn(u32, i32, u32) -> *mut c_void>(open),
+                std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut *mut u16) -> i32>(describe),
+                std::mem::transmute::<usize, extern "system" fn(*mut c_void) -> *mut c_void>(free),
+                std::mem::transmute::<usize, extern "system" fn(*mut c_void) -> i32>(close),
+                std::mem::transmute::<usize, extern "system" fn(*mut c_void, i32) -> i32>(priority),
+            )
+        };
+        const TH32CS_SNAPTHREAD: u32 = 0x4;
+        const INVALID: *mut c_void = -1isize as *mut c_void;
+        // THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION.
+        const ACCESS: u32 = 0x0020 | 0x0040 | 0x0800;
+        const BELOW_NORMAL: i32 = -1;
+        let me = std::process::id();
+        // Threads already looked at (moved, or named something else).
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut moved_total = 0u64;
+        loop {
+            let snapshot = snap(TH32CS_SNAPTHREAD, 0);
+            if !snapshot.is_null() && snapshot != INVALID {
+                let mut entry = ThreadEntry {
+                    size: std::mem::size_of::<ThreadEntry>() as u32,
+                    usage: 0,
+                    thread: 0,
+                    process: 0,
+                    base_priority: 0,
+                    delta_priority: 0,
+                    flags: 0,
+                };
+                let mut live = std::collections::HashSet::new();
+                let mut ok = first(snapshot, &mut entry) != 0;
+                while ok {
+                    if entry.process == me {
+                        live.insert(entry.thread);
+                        if !seen.contains(&entry.thread) {
+                            let handle = open(ACCESS, 0, entry.thread);
+                            if !handle.is_null() {
+                                let mut text: *mut u16 = std::ptr::null_mut();
+                                // An HRESULT: S_OK is 0.
+                                let named = describe(handle, &mut text) == 0 && !text.is_null();
+                                let mut name = String::new();
+                                if named {
+                                    // SAFETY: a NUL-terminated string the host allocated, freed below.
+                                    unsafe {
+                                        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+                                        name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                                    }
+                                    free(text.cast());
+                                }
+                                if name.starts_with(DRIVER_THREAD_PREFIX) {
+                                    bind_mask(handle, mask, Side::Background);
+                                    priority(handle, BELOW_NORMAL);
+                                    seen.insert(entry.thread);
+                                    moved_total += 1;
+                                    if moved_total == 1 || moved_total.is_power_of_two() {
+                                        tracing::info!(
+                                            moved = moved_total,
+                                            background = listed(mask as u64),
+                                            "thread placement: the driver's background threads ({DRIVER_THREAD_PREFIX} N) \
+                                             moved to the E-cores, EcoQoS, below normal (LARP_DRIVER_THREADS=free leaves them)"
+                                        );
+                                    }
+                                } else if !name.is_empty() {
+                                    // Named otherwise: the runtime names its threads as it makes them.
+                                    seen.insert(entry.thread);
+                                }
+                                close(handle);
+                            }
+                        }
+                    }
+                    ok = next(snapshot, &mut entry) != 0;
+                }
+                close(snapshot);
+                // Thread ids are reused: forget those that ended.
+                seen.retain(|t| live.contains(t));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "thread placement: could not start the thread that moves the driver's threads");
+    }
 }
 
 /// The report's line, when threads were bound since the last one.

@@ -515,6 +515,38 @@ pub(crate) struct State {
     /// skipped whole.
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     bind_cache: [Option<BindCache>; 2],
+    /// perso: vectors of keys given back, for the next key
+    /// (`LARP_OPT_BIND_REUSE`).
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    bind_spare: BindSpare,
+}
+
+/// perso: a [`BindCache`]'s vectors kept between binds.
+#[derive(Default)]
+struct BindSpare {
+    slots: Vec<(u64, Described, u64, bool)>,
+    roots: Vec<Root>,
+}
+
+/// perso: `dst` made equal to `src`, keeping `dst`'s buffers (each root's
+/// constants included) where it can.
+fn copy_roots(dst: &mut Vec<Root>, src: &[Root]) {
+    dst.truncate(src.len());
+    for (d, s) in dst.iter_mut().zip(src) {
+        match s {
+            Root::Constants(sv) => {
+                if let Root::Constants(dv) = d {
+                    dv.clear();
+                    dv.extend_from_slice(sv);
+                } else {
+                    *d = s.clone();
+                }
+            }
+            _ => *d = s.clone(),
+        }
+    }
+    let n = dst.len();
+    dst.extend(src[n..].iter().cloned());
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2248,6 +2280,7 @@ impl State {
             input_index,
             input_copies,
             bind_cache,
+            bind_spare: _,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3187,6 +3220,21 @@ impl State {
     /// built before it moved), with the live/seen state brought to where
     /// `stage_lists` brings it (idempotent there). `roots` is filled in
     /// only when the key is stored.
+    /// perso: keeps a key's vectors that are no longer needed for the next
+    /// key ([`State::bind_spare`]), the larger of each kind.
+    fn bind_recycle(&mut self, key: BindCache) {
+        if !crate::perf_flags::opt_bind_reuse() {
+            return;
+        }
+        let BindCache { roots, slots, .. } = key;
+        if slots.capacity() > self.bind_spare.slots.capacity() {
+            self.bind_spare.slots = slots;
+        }
+        if roots.capacity() > self.bind_spare.roots.capacity() {
+            self.bind_spare.roots = roots;
+        }
+    }
+
     fn bind_capture(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> BindCache {
         let live = if p.stages.iter().any(|s| s.plan.lists) {
             let live = self.live.begin();
@@ -3198,16 +3246,20 @@ impl State {
         } else {
             self.live.serial()
         };
-        let slots = self.table_slots[usize::from(compute)]
-            .iter()
-            .map(|s| {
-                let writes = match s.described {
-                    crate::tablefill::Described::Persistent(i) => crate::tablefill::writes(i),
-                    _ => 0,
-                };
-                (s.table, s.described, writes, s.built.made)
-            })
-            .collect();
+        // perso: the vector of the key a bind gave back (`bind_recycle`), not a new one per draw.
+        let mut slots = if crate::perf_flags::opt_bind_reuse() {
+            std::mem::take(&mut self.bind_spare.slots)
+        } else {
+            Vec::new()
+        };
+        slots.clear();
+        slots.extend(self.table_slots[usize::from(compute)].iter().map(|s| {
+            let writes = match s.described {
+                crate::tablefill::Described::Persistent(i) => crate::tablefill::writes(i),
+                _ => 0,
+            };
+            (s.table, s.described, writes, s.built.made)
+        }));
         BindCache {
             ptr: std::ptr::from_ref(p) as usize,
             pso: p.pso.as_raw() as usize,
@@ -3402,12 +3454,15 @@ impl State {
                 .as_ref()
                 .is_some_and(|k| self.bind_hit(k, &captured, compute))
         {
+            self.bind_recycle(captured);
             return true;
         }
         // A miss runs the stage loop: the stored key is dead until this
         // bind succeeds and stores its own, so no later bind can hit a
         // key a failed or partial bind left behind.
-        self.bind_cache[ci] = None;
+        if let Some(old) = self.bind_cache[ci].take() {
+            self.bind_recycle(old);
+        }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3661,8 +3716,16 @@ impl State {
         // stores nothing.
         if self.bind_eligible(p, compute) {
             let mut key = captured;
-            key.roots = self.roots_ref(compute).clone();
+            if crate::perf_flags::opt_bind_reuse() {
+                let mut roots = std::mem::take(&mut self.bind_spare.roots);
+                copy_roots(&mut roots, self.roots_ref(compute));
+                key.roots = roots;
+            } else {
+                key.roots = self.roots_ref(compute).clone();
+            }
             self.bind_cache[ci] = Some(key);
+        } else {
+            self.bind_recycle(captured);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {

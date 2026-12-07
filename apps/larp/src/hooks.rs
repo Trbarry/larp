@@ -1128,12 +1128,15 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static GLOBAL_TABLE_LOCK: [std::sync::Mutex<()>; GLOBAL_TABLE_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; GLOBAL_TABLE_STRIPES];
+/// First binds that locked, those that found the stripe held, nested binds
+/// that ran without their stripe (perso).
+static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The stripe this thread holds inside a bind ([`NOT_INSIDE`]: none; a
+    /// block's setter may bind another block).
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(NOT_INSIDE) };
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1160,10 +1163,45 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if written {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    // perso 2026-12-07: one lock per stripe of blocks (block % 64), not one
+    // for all: two threads rewriting different blocks no longer wait for
+    // each other. `LARP_GLOBAL_TABLE_STRIPES=0` (or `off`) keeps one lock.
+    let stripe = if global_table_striped() { index % GLOBAL_TABLE_STRIPES } else { 0 };
+    let inside = GLOBAL_TABLE_INSIDE.get();
+    if inside != NOT_INSIDE {
+        // A block's setter binding another block. With one lock (or the
+        // same stripe) this thread already holds it.
+        if inside == stripe {
+            return original(context, block);
+        }
+        // Another stripe: taken if it frees within a bounded wait. Waiting
+        // without bound could deadlock with a thread whose setter binds a
+        // block of ours; past the bound the bind runs as the title's does.
+        let begun = std::time::Instant::now();
+        let nested = loop {
+            match GLOBAL_TABLE_LOCK[stripe].try_lock() {
+                Ok(held) => break Some(held),
+                Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if begun.elapsed() > std::time::Duration::from_micros(200) {
+                        let n = GLOBAL_TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::debug!("global tables: a nested bind ran without its stripe's lock {n} times so far");
+                        }
+                        break None;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        };
+        let result = original(context, block);
+        drop(nested);
+        return result;
+    }
+    let held = match GLOBAL_TABLE_LOCK[stripe].try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1175,15 +1213,32 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            GLOBAL_TABLE_LOCK[stripe].lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_INSIDE.set(stripe);
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    GLOBAL_TABLE_INSIDE.set(NOT_INSIDE);
     drop(held);
     result
+}
+
+/// perso: stripes of [`GLOBAL_TABLE_LOCK`].
+const GLOBAL_TABLE_STRIPES: usize = 64;
+/// perso: [`GLOBAL_TABLE_INSIDE`] when this thread holds no stripe.
+const NOT_INSIDE: usize = usize::MAX;
+
+/// perso: whether global table binds lock by stripe of blocks
+/// (`LARP_GLOBAL_TABLE_STRIPES`, on unless `0`/`off`).
+fn global_table_striped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let word = std::env::var("LARP_GLOBAL_TABLE_STRIPES").unwrap_or_default().trim().to_ascii_lowercase();
+        let on = !matches!(word.as_str(), "0" | "off");
+        tracing::info!(on, stripes = GLOBAL_TABLE_STRIPES, "perf: global table binds locked by stripe of blocks (LARP_GLOBAL_TABLE_STRIPES)");
+        on
+    })
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {

@@ -69,6 +69,15 @@ pub(crate) fn opt_feed_unlocked() -> bool {
     )
 }
 
+/// perso 2026-12-07: the bind fast path's key (`draw::BindCache`) reuses
+/// its buffers from bind to bind instead of allocating two vectors (and
+/// each root's constants) per draw.
+#[inline]
+pub(crate) fn opt_bind_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_BIND_REUSE", "bind cache key buffers reused")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
