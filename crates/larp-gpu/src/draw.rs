@@ -3221,13 +3221,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
-            let list_id = list.id();
-            if self.noted_pipelines.0 != list_id {
-                self.noted_pipelines.0 = list_id;
-                self.noted_pipelines.1.clear();
-            }
-            if !self.noted_pipelines.1.contains(&pso_raw) {
-                self.noted_pipelines.1.push(pso_raw);
+            if should_note_pipeline(&mut self.noted_pipelines, list.id(), pso_raw) {
                 list.used_pipeline(&p.name);
             }
             // The title may release the pipeline before it submits the list.
@@ -6007,15 +6001,13 @@ impl State {
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
-                    if ready.is_none()
-                        && let Some(steady) = after(taken.view(), Some(&taken))
-                        && let Some(n) = n
-                        && why == 0
-                    {
+                    let initial = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    let ready = resolve_staged_ready(initial, n.is_some() && why == 0, || {
+                        let steady = after(taken.view(), Some(&taken))?;
+                        let n = n?;
                         self.seen.made_ready(list, n, steady);
-                        ready = self.seen.ready(list, n, kind, texture);
-                    }
+                        self.seen.ready(list, n, kind, texture)
+                    });
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
@@ -7647,5 +7639,76 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+fn should_note_pipeline(noted: &mut (u64, Vec<usize>), list_id: u64, pso_raw: usize) -> bool {
+    if noted.0 != list_id {
+        noted.0 = list_id;
+        noted.1.clear();
+    }
+    if noted.1.contains(&pso_raw) {
+        return false;
+    }
+    noted.1.push(pso_raw);
+    true
+}
+
+fn resolve_staged_ready(
+    initial: Option<Lasts>,
+    can_mark: bool,
+    mark: impl FnOnce() -> Option<Lasts>,
+) -> Option<Lasts> {
+    if initial.is_some() || !can_mark {
+        return initial;
+    }
+    mark()
+}
+
+#[cfg(test)]
+mod draw_dedup_tests {
+    use super::{resolve_staged_ready, should_note_pipeline, Lasts};
+
+    #[test]
+    fn noted_pipelines_registers_once_per_list_and_resets_on_new_list() {
+        let mut noted = (0, Vec::new());
+        let pso_a = 0x1000usize;
+        let pso_b = 0x2000usize;
+
+        // First registration on list 1 succeeds; repeats for same PSO/list are skipped.
+        assert!(should_note_pipeline(&mut noted, 1, pso_a));
+        assert!(!should_note_pipeline(&mut noted, 1, pso_a));
+        assert!(should_note_pipeline(&mut noted, 1, pso_b));
+        assert!(!should_note_pipeline(&mut noted, 1, pso_a));
+        assert!(!should_note_pipeline(&mut noted, 1, pso_b));
+
+        // Switching to list 2 clears the per-list cache and registers pso_a again once.
+        assert!(should_note_pipeline(&mut noted, 2, pso_a));
+        assert!(!should_note_pipeline(&mut noted, 2, pso_a));
+    }
+
+    #[test]
+    fn resolve_staged_ready_skips_redundant_lookup_when_already_ready() {
+        let mut mark_calls = 0;
+        let already = resolve_staged_ready(Some(Lasts::Opening), true, || {
+            mark_calls += 1;
+            Some(Lasts::Counts)
+        });
+        assert!(matches!(already, Some(Lasts::Opening)));
+        assert_eq!(mark_calls, 0);
+
+        let marked = resolve_staged_ready(None, true, || {
+            mark_calls += 1;
+            Some(Lasts::List)
+        });
+        assert!(matches!(marked, Some(Lasts::List)));
+        assert_eq!(mark_calls, 1);
+
+        let skipped = resolve_staged_ready(None, false, || {
+            mark_calls += 1;
+            Some(Lasts::Counts)
+        });
+        assert!(skipped.is_none());
+        assert_eq!(mark_calls, 1);
     }
 }
