@@ -521,6 +521,92 @@ pub(crate) struct State {
     /// (`LARP_OPT_BIND_REUSE`).
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     bind_spare: BindSpare,
+    /// perso: pipelines and root signatures a bind had host lists keep
+    /// (`HostList::keep_pair`), by the list's number since its reset
+    /// (`LARP_OPT_BIND_KEPT`, [`KeptPairs`]).
+    kept_pairs: KeptPairs,
+    /// perso: the persistent table lists' settledness, tracked
+    /// (`LARP_OPT_BIND_SETTLED`, [`SettledTrack`]).
+    settled: SettledTrack,
+}
+
+/// perso: a few (list number, pipeline, root signature) a bind had the
+/// host list keep (`HostList::keep_pair`), by a hash of the pipeline: a
+/// list keeps what it was given until its reset, which gives it another
+/// number ([`HostList::id`]), so a pair found here for the list's number is
+/// kept by it already and its keep would change nothing.
+#[derive(Default)]
+struct KeptPairs([(u64, usize, usize); KEPT_PAIRS]);
+
+/// Slots of [`KeptPairs`].
+const KEPT_PAIRS: usize = 32;
+
+impl KeptPairs {
+    fn slot(pso: usize) -> usize {
+        ((pso as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % KEPT_PAIRS
+    }
+
+    /// Whether the list numbered `list` was given `(pso, root)` to keep.
+    fn has(&self, list: u64, pso: usize, root: usize) -> bool {
+        self.0[Self::slot(pso)] == (list, pso, root)
+    }
+
+    /// The list numbered `list` was given `(pso, root)` to keep.
+    fn note(&mut self, list: u64, pso: usize, root: usize) {
+        self.0[Self::slot(pso)] = (list, pso, root);
+    }
+}
+
+/// perso: whether every persistent table list ([`State::persistent`]) is
+/// settled (`State::bind_builts_settled`), kept from the lists a bind
+/// handed out instead of a walk of them all at every bind. Every list is
+/// changed only through `State::built_mut` (which notes its index here
+/// before it lends it) or by the map's emptying (which forgets all of
+/// this); so a list not noted since it was last looked at is as it was
+/// then. `dirty`: indices handed out since; `unsettled`: of the others,
+/// those that were not settled.
+#[derive(Default)]
+struct SettledTrack {
+    dirty: Vec<u32>,
+    unsettled: Vec<u32>,
+}
+
+/// Indices noted dirty after which they are looked at at once, so that
+/// binds that never ask keep no long list.
+const SETTLED_DIRTY_MOST: usize = 64;
+
+impl SettledTrack {
+    fn forget(&mut self) {
+        self.dirty.clear();
+        self.unsettled.clear();
+    }
+
+    /// The lists noted since are looked at, in `persistent`.
+    fn refresh(&mut self, persistent: &crate::host::FastMap<u32, Box<Built>>) {
+        if self.dirty.is_empty() {
+            return;
+        }
+        self.dirty.sort_unstable();
+        self.dirty.dedup();
+        for &i in &self.dirty {
+            let bad = persistent.get(&i).is_some_and(|b| !built_settled(b));
+            match (self.unsettled.iter().position(|&u| u == i), bad) {
+                (None, true) => self.unsettled.push(i),
+                (Some(at), false) => {
+                    self.unsettled.swap_remove(at);
+                }
+                _ => {}
+            }
+        }
+        self.dirty.clear();
+    }
+}
+
+/// A made table list with nothing owed: no entry's making-readable work
+/// waits for a read, and none names fed-heap bytes the stage would take
+/// as a slot alone (`State::bind_builts_settled`).
+fn built_settled(b: &Built) -> bool {
+    !b.made || (b.owed == 0 && b.bytes.is_empty())
 }
 
 /// perso: a [`BindCache`]'s vectors kept between binds.
@@ -973,6 +1059,8 @@ impl State {
             }
         }
         crate::host::Reuse::reuse(&mut self.persistent);
+        // (No list left: none unsettled.)
+        self.settled.forget();
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
@@ -2036,6 +2124,20 @@ fn view_bias(
     })
 }
 
+/// perso: [`view_bias`] for a bind, from the list's memo: its lent answer
+/// (no count taken on the copy) and the copy's own base (no call into the
+/// host), the same dword (`LARP_OPT_BIND_REFS`).
+fn view_bias_lent(roots: &[Root], blocks: &[UploadBlock], slot: u8, memo: &mut Memo) -> u32 {
+    let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
+        return 0;
+    };
+    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+        return (address & 15) as u32;
+    }
+    memo.find_ref(address, 1, Asker::ViewBias)
+        .map_or(0, |s| ((s.gpu(address) - s.base_gpu()) & 15) as u32)
+}
+
 /// Brings a root shader resource view at `address` in `shadow` up to date
 /// for a draw: with a `size` from the engine's setter (`crate::rootsize`)
 /// that many bytes, copied whole at submission with nothing asked of the
@@ -2410,6 +2512,8 @@ impl State {
             input_copies,
             bind_cache,
             bind_spare: _,
+            kept_pairs,
+            settled,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2481,6 +2585,8 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *bind_cache = [None, None];
+        *kept_pairs = KeptPairs::default();
+        settled.forget();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2516,6 +2622,33 @@ impl State {
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
         Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+    }
+
+    /// perso: [`State::upload_view`] in one look through the blocks and
+    /// with no count taken on the block's buffer (`LARP_OPT_BIND_REFS`):
+    /// None if `address` lies in no block the list handed out; else what
+    /// `upload_view` gives of it, the offset and the host GPU address, or
+    /// None inside if the list had no upload memory for the block. The
+    /// block's bytes are given the list as `upload_view` gives them.
+    fn upload_view_at(&mut self, list: &HostList, address: u64) -> Option<Option<(u64, u64)>> {
+        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+        if block.copy.is_none() {
+            let Some((buffer, offset, gpu, to)) = list.scratch_view(block.len) else {
+                return Some(None);
+            };
+            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
+            block.copy = Some((buffer.to_owned(), offset, gpu));
+        }
+        let Some(&(_, offset, gpu)) = block.copy.as_ref() else {
+            return Some(None);
+        };
+        let into = address - block.start;
+        #[cfg(feature = "diagnostics")]
+        {
+            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
+            UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
+        }
+        Some(Some((offset + into, gpu + into)))
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -3447,7 +3580,26 @@ impl State {
     fn bind_builts_settled(&self, compute: bool) -> bool {
         let settled = |b: &Built| !b.made || (b.owed == 0 && b.bytes.is_empty());
         self.table_slots[usize::from(compute)].iter().all(|s| settled(&s.built))
-            && self.persistent.values().all(|b| settled(b))
+            && self.persistent_settled()
+    }
+
+    /// Whether every persistent table list is settled: as tracked
+    /// (`LARP_OPT_BIND_SETTLED`, [`SettledTrack`], looked at since the
+    /// last list handed out: `State::settled_refresh`), else by a walk of
+    /// them all.
+    fn persistent_settled(&self) -> bool {
+        if crate::perf_flags::opt_bind_settled() && self.settled.dirty.is_empty() {
+            return self.settled.unsettled.is_empty();
+        }
+        self.persistent.values().all(|b| built_settled(b))
+    }
+
+    /// perso: the persistent table lists handed out since they were last
+    /// looked at are looked at ([`SettledTrack`]).
+    fn settled_refresh(&mut self) {
+        if crate::perf_flags::opt_bind_settled() {
+            self.settled.refresh(&self.persistent);
+        }
     }
 
     /// Whether a bind of `p` just done may be skipped whole when its key
@@ -3461,7 +3613,11 @@ impl State {
     /// work of its own), and any table list left unsettled.
     fn bind_eligible(&self, p: &HostPipeline, compute: bool) -> bool {
         use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES};
-        if !self.bind_builts_settled(compute) {
+        // perso: the stages looked at first, the lists after: the same
+        // answer, with no look at the lists for a stage that bars it
+        // (`LARP_OPT_BIND_SETTLED`).
+        let lists_first = !crate::perf_flags::opt_bind_settled();
+        if lists_first && !self.bind_builts_settled(compute) {
             return false;
         }
         let view_heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
@@ -3491,7 +3647,7 @@ impl State {
                 }
             }
         }
-        true
+        lists_first || self.bind_builts_settled(compute)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -3568,7 +3724,17 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep_pair(&p.pso, &p.root);
+            // (perso: not asked again of a list that keeps them already,
+            // `LARP_OPT_BIND_KEPT`.)
+            if crate::perf_flags::opt_bind_kept() {
+                let (id, pso) = (list.id(), p.pso.as_raw() as usize);
+                if !self.kept_pairs.has(id, pso, root) {
+                    list.keep_pair(&p.pso, &p.root);
+                    self.kept_pairs.note(id, pso, root);
+                }
+            } else {
+                list.keep_pair(&p.pso, &p.root);
+            }
         }
         // The bind fast path ([`BindCache`]): heaps, root signature and
         // pipeline are already set as this bind sets them, and what this
@@ -3576,6 +3742,12 @@ impl State {
         // point rested on: the stage loop would send nothing and do no
         // work the list still needs. Diagnostics builds always run it.
         let captured = self.bind_capture(list, p, compute);
+        // (perso: the persistent lists handed out since are looked at,
+        // `LARP_OPT_BIND_SETTLED`.)
+        #[cfg(not(feature = "diagnostics"))]
+        if self.bind_cache[ci].is_some() {
+            self.settled_refresh();
+        }
         #[cfg(not(feature = "diagnostics"))]
         if _pre == (p.pso.as_raw() as usize, p.root.as_raw() as usize, self.heaps)
             && self.bind_cache[ci]
@@ -3647,6 +3819,11 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
+                // (perso, after #2606: the vector given back for the next bind,
+                // `LARP_OPT_BIND_REUSE`.)
+                if crate::perf_flags::opt_bind_reuse() {
+                    self.scratch.made = made;
+                }
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -3660,6 +3837,11 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
+                    // (perso, after #2606: the vector given back for the next bind,
+                    // `LARP_OPT_BIND_REUSE`.)
+                    if crate::perf_flags::opt_bind_reuse() {
+                        self.scratch.made = made;
+                    }
                     return false;
                 };
                 Some(ready)
@@ -3673,9 +3855,11 @@ impl State {
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
-                        });
+                        values[u.index as usize] = if crate::perf_flags::opt_bind_refs() {
+                            view_bias_lent(roots, &self.upload_blocks, u.slot, &mut self.memo)
+                        } else {
+                            view_bias(roots, &self.upload_blocks, u.slot, |a| self.memo.find(a, 1, Asker::ViewBias))
+                        };
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
@@ -3779,10 +3963,13 @@ impl State {
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
+                    // (perso: with no count on the block's buffer, `LARP_OPT_BIND_REFS`.)
+                    let block = if crate::perf_flags::opt_bind_refs() {
+                        self.upload_view_at(list, address).flatten().map(|(_, gpu)| gpu)
+                    } else {
+                        self.upload_view(list, address).map(|(_, _, gpu, _)| gpu)
+                    }
+                    .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
                         continue;
                     };
@@ -3842,6 +4029,7 @@ impl State {
         // Kept for the bind fast path ([`BindCache`]): what this bind, read
         // before it ran, rested on. A bind that could not be skipped whole
         // stores nothing.
+        self.settled_refresh();
         if self.bind_eligible(p, compute) {
             let mut key = captured;
             if crate::perf_flags::opt_bind_reuse() {
@@ -3899,6 +4087,19 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
+        // perso: a slot the list has: its copy brought up to date as lent
+        // by the slot, with no count taken on it (`LARP_OPT_BIND_REFS`).
+        if crate::perf_flags::opt_bind_refs()
+            && let Some(&(index, ref shadow)) = self.root_uav_slots.get(&key)
+        {
+            if let (Some(a), Some(s)) = (address, shadow) {
+                ready(a, s);
+            }
+            let handle = host.gpu_handle(index);
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+            return true;
+        }
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -3974,7 +4175,33 @@ impl State {
         if crate::shadow::in_null_page(address) {
             return None;
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
+        // perso: the same, with no count taken on the block's buffer or the
+        // copy and no call into the host for the copy's base
+        // (`LARP_OPT_BIND_REFS`).
+        let lent = if crate::perf_flags::opt_bind_refs() {
+            match self.upload_view_at(list, address) {
+                Some(Some((offset, gpu))) => Some((gpu, offset)),
+                Some(None) => {
+                    #[cfg(feature = "diagnostics")]
+                    null(buffer_null::NO_COPY);
+                    return None;
+                }
+                None => {
+                    let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
+                        #[cfg(feature = "diagnostics")]
+                        null(buffer_null::NO_COPY);
+                        return None;
+                    };
+                    refresh_root_srv(list, s, address, size, s.left(address));
+                    Some((s.gpu(address), s.gpu(address) - s.base_gpu()))
+                }
+            }
+        } else {
+            None
+        };
+        let (gpu, offset) = if let Some(lent) = lent {
+            lent
+        } else if self.in_upload_block(address) {
             let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
@@ -6213,6 +6440,14 @@ impl State {
         match at {
             At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
+                // perso: noted before it is lent: it may change
+                // (`LARP_OPT_BIND_SETTLED`, [`SettledTrack`]).
+                if crate::perf_flags::opt_bind_settled() {
+                    if self.settled.dirty.len() >= SETTLED_DIRTY_MOST {
+                        self.settled.refresh(&self.persistent);
+                    }
+                    self.settled.dirty.push(i);
+                }
                 let pool = &mut self.built_pool;
                 self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
             }
@@ -8072,6 +8307,169 @@ mod tests {
                     assert_eq!(reads.has(k), by_kinds || picks.contains(&k), "entry {k} of {len}, pattern {pattern}");
                 }
             }
+        }
+    }
+
+    /// A small deterministic generator for the tests below.
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// perso (`LARP_OPT_BIND_SETTLED`): the tracked answer of whether every
+    /// persistent list is settled is the walk's, whatever the lists handed
+    /// out do between looks, through refreshes forced by a long dirty list
+    /// and the map's emptying.
+    #[test]
+    fn tracked_persistent_settledness_is_the_walks() {
+        assert!(crate::perf_flags::opt_bind_settled(), "the tests run with the switch on");
+        let walk = |s: &State| s.persistent.values().all(|b| built_settled(b));
+        for round in 0..40u64 {
+            let mut seed = 0x9E37_79B9_7F4A_7C15 ^ (round + 1).wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let mut state = State::default();
+            let tables = 1 + (round % 12) as u32 * 7;
+            for step in 0..600 {
+                let r = next(&mut seed);
+                match r % 16 {
+                    // The map emptied (the list's tables done).
+                    0 if step % 97 == 0 => {
+                        state.dynamic.clear();
+                        state.tables_gone = false;
+                        state.tables_done();
+                    }
+                    // A look, as a bind makes one.
+                    0..=3 => {
+                        state.settled_refresh();
+                        assert_eq!(state.persistent_settled(), walk(&state), "round {round} step {step}");
+                    }
+                    // A list handed out and changed (or not).
+                    _ => {
+                        let i = (r >> 8) as u32 % tables;
+                        let b = state.built_mut(false, At::Persistent(i));
+                        match (r >> 20) % 5 {
+                            0 => b.made = !b.made,
+                            1 => b.owed = (r >> 24) as u32 % 3,
+                            2 => b.bytes.push(1),
+                            3 => b.bytes.clear(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            state.settled_refresh();
+            assert_eq!(state.persistent_settled(), walk(&state), "round {round} at the end");
+        }
+    }
+
+    /// perso: the lent swap a table's stand makes (`State::stage_lists`):
+    /// the list taken out, a stand-in put in its place and the list put
+    /// back, with a look between, still answers as the walk.
+    #[test]
+    fn a_list_lent_out_and_back_is_looked_at_again() {
+        let mut state = State::default();
+        let at = At::Persistent(3);
+        state.built_mut(false, at).made = true;
+        state.settled_refresh();
+        assert!(state.persistent_settled());
+        let mut built = std::mem::take(state.built_mut(false, at));
+        state.settled_refresh();
+        assert!(state.persistent_settled());
+        built.owed = 1;
+        *state.built_mut(false, at) = built;
+        state.settled_refresh();
+        assert!(!state.persistent_settled());
+        assert!(!state.persistent.values().all(|b| built_settled(b)));
+        state.built_mut(false, at).owed = 0;
+        state.settled_refresh();
+        assert!(state.persistent_settled());
+    }
+
+    /// perso (`LARP_OPT_BIND_KEPT`): a pair is found only for the list
+    /// number, pipeline and root signature it was noted with.
+    #[test]
+    fn kept_pairs_answer_only_what_was_noted() {
+        let mut kept = KeptPairs::default();
+        let mut seed = 77u64;
+        let mut noted = Vec::new();
+        for _ in 0..500 {
+            let (id, pso, root) = (next(&mut seed) % 4 + 1, (next(&mut seed) % 200) as usize * 16 + 0x1000, 0x2000);
+            kept.note(id, pso, root);
+            noted.push((id, pso, root));
+            assert!(kept.has(id, pso, root));
+            assert!(!kept.has(id + 10, pso, root));
+            assert!(!kept.has(id, pso, root + 8));
+        }
+        // Whatever it says it has was noted.
+        for id in 1..=4 {
+            for k in 0..200usize {
+                let pso = k * 16 + 0x1000;
+                if kept.has(id, pso, 0x2000) {
+                    assert!(noted.contains(&(id, pso, 0x2000)));
+                }
+            }
+        }
+    }
+
+    /// perso (`LARP_OPT_BIND_REFS`): a root view's bias dword is the same
+    /// by the memo's lent answer as by its counted one.
+    #[test]
+    fn view_bias_lent_is_view_bias() {
+        let data = vec![0u8; 4096];
+        let start = data.as_ptr() as u64 + 3;
+        let blocks = [UploadBlock { start, len: 1000, copy: None }];
+        let roots = vec![
+            Root::None,
+            Root::View(start + 21, 0),
+            Root::View(start + 999, 64),
+            Root::View(start + 1000, 0),
+            Root::Table(0x5000),
+            Root::View(0x10, 0),
+        ];
+        let mut a = Memo::default();
+        let mut b = Memo::default();
+        for slot in 0..8u8 {
+            let counted = view_bias(&roots, &blocks, slot, |x| a.find(x, 1, Asker::ViewBias));
+            let lent = view_bias_lent(&roots, &blocks, slot, &mut b);
+            assert_eq!(counted, lent, "slot {slot}");
+        }
+        assert_eq!(view_bias_lent(&roots, &blocks, 1, &mut b), ((start + 21) & 15) as u32);
+    }
+
+    /// perso (`LARP_OPT_BIND_REFS`): a copy's base is its buffer's GPU
+    /// address, and a root view's place in a block of upload memory is the
+    /// same by the one look as by `upload_view`.
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn bind_refs_answers_as_the_host_calls() {
+        let host = crate::host::host().unwrap();
+        let (buffer, _) = host.shared_buffer(crate::hostmem::Pool::Copies, 1 << 16).unwrap();
+        // SAFETY: a live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        let shadow = crate::shadow::Shadow::pieces(buffer, 0x10_0000, 1 << 16);
+        assert_eq!(shadow.base_gpu(), base);
+        let list = host.new_list().unwrap();
+        let bytes = vec![7u8; 8192];
+        let at = bytes.as_ptr() as u64;
+        let mut s = State::default();
+        s.upload_block(at + 16, 256);
+        s.upload_block(at + 4096, 1024);
+        // The first block's copy made by the one look, the second's by
+        // `upload_view`: each then answers as the other.
+        for (k, address) in [at, at + 16, at + 17, at + 271, at + 272, at + 5000, at + 4096, at + 5119, at + 5120, 0x10]
+            .into_iter()
+            .enumerate()
+        {
+            let (lent, counted) = if k < 5 {
+                let lent = s.upload_view_at(&list, address);
+                (lent, s.upload_view(&list, address).map(|(_, offset, gpu, _)| (offset, gpu)))
+            } else {
+                let counted = s.upload_view(&list, address).map(|(_, offset, gpu, _)| (offset, gpu));
+                (s.upload_view_at(&list, address), counted)
+            };
+            assert_eq!(lent.is_some(), s.in_upload_block(address), "{address:#x}");
+            assert_eq!(lent.flatten(), counted, "{address:#x}");
         }
     }
 }
