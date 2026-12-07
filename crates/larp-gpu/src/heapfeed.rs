@@ -29,8 +29,9 @@
 //! once, and each announcement writes the title's bytes straight into it on
 //! the caller's thread ([`written`]): no upload memory, nothing queued,
 //! nothing copied at the submission, and no lock of the feed's. Writes over
-//! the same bytes are kept apart by striped locks and fenced before those
-//! are let go; the card's own ranges are held from the cut through the
+//! the same bytes are kept apart, by their byte ranges in flight
+//! (`LARP_OPT_FEED_RANGES`, [`direct_write_apart`]) or by striped locks,
+//! and fenced before another may begin; the card's own ranges are held from the cut through the
 //! writes. The title's own rule, that it rewrites a range only once the
 //! work reading it is done, is what the copies relied on as well (their
 //! copy queue does not wait for earlier lists either). The scatter of
@@ -2058,20 +2059,27 @@ const STRIPE_BYTES: usize = 1 << STRIPE_SHIFT;
 /// The stripes heap offsets `[a, b)` meet (`a < b`), as a set of
 /// [`STRIPE_COUNT`] bits.
 fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
-    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
-    if last - first + 1 >= STRIPE_COUNT {
-        return [!0; STRIPE_COUNT / 64];
+    stripe_set(a, b, STRIPE_SHIFT)
+}
+
+/// The stripes of `1 << shift` bytes heap offsets `[a, b)` meet (`a < b`),
+/// counted modulo `64 * W`, as a set of that many bits.
+fn stripe_set<const W: usize>(a: usize, b: usize, shift: u32) -> [u64; W] {
+    let count = 64 * W;
+    let (first, last) = (a >> shift, (b - 1) >> shift);
+    if last - first + 1 >= count {
+        return [!0; W];
     }
-    let mut set = [0u64; STRIPE_COUNT / 64];
+    let mut set = [0u64; W];
     for g in first..=last {
-        let i = g % STRIPE_COUNT;
+        let i = g % count;
         set[i / 64] |= 1 << (i % 64);
     }
     set
 }
 
 /// The stripes of a set, in ascending order.
-fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
+fn stripe_order<const W: usize>(set: [u64; W]) -> impl Iterator<Item = usize> {
     set.into_iter().enumerate().flat_map(|(w, mut bits)| {
         std::iter::from_fn(move || {
             (bits != 0).then(|| {
@@ -2101,8 +2109,21 @@ fn store_fence() {
 
 /// Heap offsets `[a, b)` of the mapped card buffer at `base` written by
 /// `write` (given the address of `a` in the mapping), whole and forward,
-/// under the range's stripes, and fenced before they are let go.
+/// apart from any other write over the same bytes, and fenced before
+/// another may begin: kept apart by byte range ([`direct_write_apart`],
+/// `LARP_OPT_FEED_RANGES`, on by default) or under the range's stripes
+/// ([`direct_write_striped`]). The switch is read once, so every write of
+/// the run is kept apart the same way.
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    if crate::perf_flags::opt_feed_ranges() {
+        direct_write_apart(base, a, b, write);
+    } else {
+        direct_write_striped(base, a, b, write);
+    }
+}
+
+/// [`direct_write`] under the range's [`STRIPES`], held across the write.
+fn direct_write_striped(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let set = stripes(a, b);
     let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
     for i in stripe_order(set) {
@@ -2112,6 +2133,136 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     store_fence();
     drop(guards);
 }
+
+/// The writes in flight with ranges kept apart ([`direct_write_apart`]):
+/// one list per [`FLIGHT_BYTES`] of the heap, modulo their number, of the
+/// heap ranges being written that meet it. A list's lock is held only to
+/// look at it and change it, never across a write.
+static FLIGHTS: [FlightStripe; FLIGHT_COUNT] = [const { FlightStripe::new() }; FLIGHT_COUNT];
+const FLIGHT_COUNT: usize = 1024;
+const FLIGHT_SHIFT: u32 = 12;
+#[cfg(test)]
+const FLIGHT_BYTES: usize = 1 << FLIGHT_SHIFT;
+/// How many writes one list holds at once; one more waits for room.
+const FLIGHT_ROOM: usize = 6;
+
+/// The heap ranges `[a, b)` in flight that meet one stripe, and how many
+/// writes wait for one of them to land.
+struct Flight {
+    n: u32,
+    waiting: u32,
+    at: [(usize, usize); FLIGHT_ROOM],
+}
+
+impl Flight {
+    const fn new() -> Flight {
+        Flight { n: 0, waiting: 0, at: [(0, 0); FLIGHT_ROOM] }
+    }
+
+    fn in_flight(&self) -> &[(usize, usize)] {
+        &self.at[..self.n as usize]
+    }
+
+    /// Whether `[a, b)` may go in now: it meets no range in flight, and
+    /// there is room.
+    fn clear_for(&self, a: usize, b: usize) -> bool {
+        (self.n as usize) < FLIGHT_ROOM && !self.in_flight().iter().any(|&(c, d)| c < b && a < d)
+    }
+
+    fn push(&mut self, a: usize, b: usize) {
+        self.at[self.n as usize] = (a, b);
+        self.n += 1;
+    }
+
+    /// `[a, b)` landed. Ranges in one list never meet, so it is there once.
+    fn remove(&mut self, a: usize, b: usize) {
+        let n = self.n as usize;
+        if let Some(i) = self.at[..n].iter().position(|&r| r == (a, b)) {
+            self.at[i] = self.at[n - 1];
+            self.n -= 1;
+        }
+    }
+}
+
+/// A stripe's list, and where writes wait for it to change; a cache line
+/// or two of its own.
+#[repr(align(64))]
+struct FlightStripe {
+    flight: Mutex<Flight>,
+    landed: std::sync::Condvar,
+}
+
+impl FlightStripe {
+    const fn new() -> FlightStripe {
+        FlightStripe { flight: Mutex::new(Flight::new()), landed: std::sync::Condvar::new() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Flight> {
+        self.flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A write's place in the lists of the stripes it meets: `held` of them, the
+/// first in ascending order. Dropped (the write landed, or unwound), it
+/// leaves each and wakes the writes waiting there.
+struct Flying {
+    a: usize,
+    b: usize,
+    set: [u64; FLIGHT_COUNT / 64],
+    held: usize,
+}
+
+impl Drop for Flying {
+    fn drop(&mut self) {
+        for i in stripe_order(self.set).take(self.held) {
+            let stripe = &FLIGHTS[i];
+            let mut flight = stripe.lock();
+            flight.remove(self.a, self.b);
+            let wake = flight.waiting > 0;
+            drop(flight);
+            if wake {
+                stripe.landed.notify_all();
+            }
+        }
+    }
+}
+
+/// [`direct_write`] kept apart by byte range: `[a, b)` goes into the list
+/// of each stripe it meets ([`FLIGHTS`]), in ascending order, once it meets
+/// no range in flight there; then it is written and fenced with no lock
+/// held, and leaves the lists.
+///
+/// Two writes over the same bytes both go into the list of the stripe of
+/// their first shared byte, so one is in flight there only once the other
+/// has left it, after its bytes were written and fenced: the later one's
+/// bytes, taken later, are the ones left, as under [`STRIPES`]. Writes over
+/// different bytes, however close, are in flight together. A write waits
+/// only at the first stripe it is not yet in, for writes in flight there,
+/// and those are in every stripe before it already: what each waits for
+/// lies further on, so no wait comes back round to it.
+fn direct_write_apart(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    debug_assert!(a < b);
+    let mut flying = Flying { a, b, set: stripe_set(a, b, FLIGHT_SHIFT), held: 0 };
+    for i in stripe_order(flying.set) {
+        let stripe = &FLIGHTS[i];
+        let mut flight = stripe.lock();
+        while !flight.clear_for(a, b) {
+            flight.waiting += 1;
+            flight = stripe.landed.wait(flight).unwrap_or_else(|e| e.into_inner());
+            flight.waiting -= 1;
+        }
+        flight.push(a, b);
+        drop(flight);
+        flying.held += 1;
+    }
+    write((base + a) as *mut u8);
+    store_fence();
+    drop(flying);
+}
+
+#[cfg(test)]
+#[path = "heapfeed/apart_tests.rs"]
+mod apart_tests;
 
 /// The first fill with the direct feed: the heap's whole range `[start,
 /// end)` written straight into the mapped card buffer, under the feed's
