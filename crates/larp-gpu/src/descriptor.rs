@@ -194,23 +194,17 @@ fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
         return;
     };
     let last = dst.saturating_add(u64::from(count - 1).saturating_mul(step));
-    let Some(&(start, end, at)) = heaps
+    let Some(&(_, end, at)) = heaps
         .iter()
         .find(|&&(start, end, _)| start <= last && dst < end)
     else {
         return;
     };
-    if dst < start {
-        // Range starts below this shader-visible heap and runs into it: fall back
-        // to per-slot mirroring to match main's slot-by-slot loop identically.
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, by);
-        }
-        return;
-    }
     // SAFETY: a heap is in the list until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
+    // A range that starts below the heap (no index for `dst`) and runs into
+    // it is mirrored slot by slot, as main does.
     let Some(first_index) = heap.index(dst) else {
         for i in 0..u64::from(count) {
             mirror(dst + i * step, by);
