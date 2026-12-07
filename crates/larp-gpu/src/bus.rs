@@ -160,7 +160,8 @@ pub(crate) fn line(frames: f64) {
          pieces from the flights' fetches {:.2}, fetched with a wait {:.2}); the card with nothing of ours queued {:.2} ms \
          a frame in {:.1} stretches (the longest {:.1} ms): before the relay told the title what had landed {:.2}, our \
          submitting thread working {:.2}, the rest (the title's own time) {:.2}; host queues put behind a wait for the \
-         copy queue {:.1} a frame",
+         copy queue {:.1} a frame; the relay's landings a frame: told ahead of later flights' copy-backs {:.2} \
+         (LARP_RELAY_EARLY_TELL, LARP_RELAY_TELL_SPLIT), told behind a later flight's copy-back {:.2}",
         mb(up_total),
         mb(b[Src::DownInflight as usize] + b[Src::DownFetched as usize]),
         mb(b[Src::DownInflight as usize]),
@@ -172,6 +173,8 @@ pub(crate) fn line(frames: f64) {
         ms(ours),
         ms(title),
         COPY_WAITS.swap(0, Relaxed) as f64 / frames,
+        crate::host::RELAY_TELLS[0].swap(0, Relaxed) as f64 / frames,
+        crate::host::RELAY_TELLS[1].swap(0, Relaxed) as f64 / frames,
     );
 }
 
