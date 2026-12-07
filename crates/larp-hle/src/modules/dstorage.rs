@@ -503,16 +503,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-<<<<<<< HEAD
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-=======
+        let by_ram = dstorage_workers_for(total_ram_gib(), parallelism);
         // On a hybrid host these workers are bound to the lesser cores
         // (below), so more of them than those cores only time-slice.
         let default_workers = larp_core::placement::lesser_cores_mask()
-            .map(|mask| (mask.count_ones() as usize).max(2))
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
->>>>>>> 82ff4e6 (perso: P-cores for urgent compiles and wide shadow pool, DStorage on E-cores, HDR on any output, auto texture drop on VRAM overflow, tearing log)
+            .map_or(by_ram, |mask| by_ram.min((mask.count_ones() as usize).max(2)));
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
