@@ -1044,6 +1044,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+        // `LARP_DEFER_RECORD`: every list's queued commands run (a worker's
+        // waited for) here, on the submitting thread, before anything reads
+        // the lists or takes a lock of the queue's (`hold`), and so before
+        // an asynchronous submission (`LARP_ASYNC_SUBMIT`) takes their host
+        // lists, fully recorded and closed, in the title's order. Nothing
+        // when off.
+        if crate::perf_flags::defer_record() {
+            for &l in lists {
+                crate::list::drain(l);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
             this as usize,

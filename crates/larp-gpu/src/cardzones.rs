@@ -174,6 +174,15 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// What the title records on this thread ([`title_records`]), for a
+/// command run later or on another thread (`crate::list`'s queue,
+/// `LARP_DEFER_RECORD`), which says it again around its run. `None` when
+/// lists take no timestamps ([`mark`] reads it only then): nothing to say.
+#[inline]
+pub(crate) fn recording_scope() -> Option<Option<&'static str>> {
+    on().then(|| SCOPE.get())
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
@@ -1183,6 +1192,7 @@ pub(crate) fn report() {
         draws.join("; ")
     );
     crate::framewaits::report(frames);
+    crate::list::sync_report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {

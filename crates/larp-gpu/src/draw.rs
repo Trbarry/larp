@@ -2434,6 +2434,22 @@ macro_rules! once {
     }};
 }
 
+/// The render target views recorded at `handles` (the title's CPU
+/// descriptors), in order, into `out` (emptied first); a handle with no
+/// recorded view is left out (said once).
+pub(crate) fn target_records(handles: &[u64], out: &mut Vec<crate::descriptor::RtvRecord>) {
+    out.clear();
+    for &h in handles {
+        match crate::descriptor::rtv_record(h) {
+            Some(record) => out.push(record),
+            None => once!(
+                handle = format_args!("{h:#x}"),
+                "render target: no recorded view"
+            ),
+        }
+    }
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -2847,14 +2863,16 @@ impl State {
     /// another address is a persistent table's or nothing described it,
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
-    pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+    /// `noted`: the layout of the binding thread's fill of `handle`
+    /// (`crate::tablefill::noted`), taken at the title's call.
+    pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -2913,17 +2931,40 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
-        self.target_views.clear();
-        for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
-                None => once!(
-                    handle = format_args!("{h:#x}"),
-                    "render target: no recorded view"
-                ),
-            }
-        }
+        target_records(handles, &mut self.target_views);
         self.depth_view = crate::descriptor::dsv_record(depth);
+        self.targets_set_with_views(list);
+    }
+
+    /// [`State::set_targets`] with the views its handles named read before
+    /// ([`target_records`] and `crate::descriptor::dsv_record`, at the
+    /// title's call): for a command queued on its list
+    /// (`LARP_DEFER_RECORD`, `crate::list`). A view is the title's CPU
+    /// descriptor, which the title may write again once its call returns, as
+    /// D3D12 lets it: read later, the slot could name another target.
+    pub(crate) fn set_targets_read(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        depth: u64,
+        views: &[crate::descriptor::RtvRecord],
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        self.target_views.extend_from_slice(views);
+        self.depth_view = depth_view;
+        self.targets_set_with_views(list);
+    }
+
+    /// The end of [`State::set_targets`], its views read.
+    fn targets_set_with_views(&mut self, list: &HostList) {
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }

@@ -12965,7 +12965,7 @@ impl HostList {
     /// submission. Checked in [`Host::submit`] alongside `had_deferred` from
     /// [`HostList::run_deferred`] to avoid re-locking `self.deferred` after
     /// `at_close.run(false)`.
-    fn skippable_after_steps(&self) -> bool {
+    pub(crate) fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -19201,6 +19201,9 @@ pub(crate) mod pix_test_support {
         BeginEvent(String),
         EndEvent,
         Close,
+        /// A `Barrier` call: its global barriers (sync before, after, access
+        /// before, after), and how many texture barriers it has.
+        Barrier { globals: Vec<[i32; 4]>, textures: u32 },
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -19216,6 +19219,8 @@ pub(crate) mod pix_test_support {
         offset_of!(ID3D12GraphicsCommandList_Vtbl, BeginEvent) / size_of::<*const ()>();
     const SLOT_END_EVENT: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, EndEvent) / size_of::<*const ()>();
+    const SLOT_BARRIER: usize =
+        offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>();
 
     #[repr(C)]
     struct MockD3D12List {
@@ -19277,6 +19282,24 @@ pub(crate) mod pix_test_support {
             drop(unsafe { Box::from_raw(this.cast::<MockD3D12List>()) });
         }
         prev - 1
+    }
+
+    unsafe extern "system" fn mock_barrier(this: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        let (mut globals, mut textures) = (Vec::new(), 0);
+        // SAFETY: the caller passes `count` groups, each its barriers.
+        for g in unsafe { std::slice::from_raw_parts(groups, count as usize) } {
+            if g.Type == D3D12_BARRIER_TYPE_GLOBAL {
+                let gs = unsafe { std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, g.NumBarriers as usize) };
+                globals.extend(gs.iter().map(|b| [b.SyncBefore.0, b.SyncAfter.0, b.AccessBefore.0, b.AccessAfter.0]));
+            } else if g.Type == D3D12_BARRIER_TYPE_TEXTURE {
+                textures += g.NumBarriers;
+            }
+        }
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::Barrier { globals, textures });
     }
 
     unsafe extern "system" fn mock_close(this: *mut c_void) -> windows::core::HRESULT {
@@ -19368,6 +19391,7 @@ pub(crate) mod pix_test_support {
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
         t[SLOT_END_EVENT] = mock_end_event as *const ();
+        t[SLOT_BARRIER] = mock_barrier as *const ();
         t
     }
 
