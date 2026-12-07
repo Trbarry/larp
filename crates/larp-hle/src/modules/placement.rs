@@ -988,7 +988,8 @@ mod tests {
         answers.recv().unwrap();
         let first = finder.pass(prefix, 1, &mut seen);
         assert_eq!(first.moved, 0, "named otherwise: {first:?}");
-        assert!(first.threads >= 2 && first.named >= 1 && first.refused == 0, "{first:?}");
+        // Threads of other tests may end between the listing and the open (refused): not this test's.
+        assert!(first.threads >= 2 && first.named >= 1, "{first:?}");
         to_thread.send(1).unwrap();
         answers.recv().unwrap();
         let second = finder.pass(prefix, 1, &mut seen);
