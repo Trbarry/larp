@@ -770,7 +770,14 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        // Into or out of the unordered access layout: a depth texture's
+        // colour twin is made now if it is made lazily.
+        let host_side = if r.layout.contains(&LAYOUT_UNORDERED_ACCESS) {
+            crate::resource::host_side_twin
+        } else {
+            crate::resource::host_side
+        };
+        let Some((copy, twin)) = (!resource.is_null()).then(|| host_side(resource)).flatten() else {
             self.refused += 1;
             return;
         };
