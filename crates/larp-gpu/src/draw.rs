@@ -3344,10 +3344,15 @@ impl State {
     /// sampler table: made readable afresh at every bind, with no owed
     /// work of its own), and any table list left unsettled.
     fn bind_eligible(&self, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_builts_settled(compute) && self.bind_shape_eligible(p, compute)
+    }
+
+    /// [`State::bind_eligible`] but for the table lists' settling: what of
+    /// it the pipeline, the bind point's roots and the heaps decide, none of
+    /// which a bind changes. False: no bind of `p` under these roots and
+    /// heaps is ever stored, so none can be found again.
+    fn bind_shape_eligible(&self, p: &HostPipeline, compute: bool) -> bool {
         use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES};
-        if !self.bind_builts_settled(compute) {
-            return false;
-        }
         let view_heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
         for stage in &p.stages {
             let plan = &stage.plan;
@@ -3461,14 +3466,22 @@ impl State {
         // bind rests on is what the last successful bind of this bind
         // point rested on: the stage loop would send nothing and do no
         // work the list still needs. Diagnostics builds always run it.
-        let captured = self.bind_capture(list, p, compute);
+        // A bind whose pipeline, roots and heaps bar the fast path
+        // (`bind_shape_eligible`, which the bind does not change) reads no
+        // key: none it could match was stored, and it stores none
+        // (`perf_flags::opt_bind_shape`; off: the key read at every bind).
+        let shape = crate::perf_flags::opt_bind_shape();
+        let captured = (!shape || self.bind_shape_eligible(p, compute)).then(|| self.bind_capture(list, p, compute));
         #[cfg(not(feature = "diagnostics"))]
-        if _pre == (p.pso.as_raw() as usize, p.root.as_raw() as usize, self.heaps)
+        if let Some(got) = &captured
+            && _pre == (p.pso.as_raw() as usize, p.root.as_raw() as usize, self.heaps)
             && self.bind_cache[ci]
                 .as_ref()
-                .is_some_and(|k| self.bind_hit(k, &captured, compute))
+                .is_some_and(|k| self.bind_hit(k, got, compute))
         {
-            self.bind_recycle(captured);
+            if let Some(captured) = captured {
+                self.bind_recycle(captured);
+            }
             return true;
         }
         // A miss runs the stage loop: the stored key is dead until this
@@ -3728,18 +3741,23 @@ impl State {
         // Kept for the bind fast path ([`BindCache`]): what this bind, read
         // before it ran, rested on. A bind that could not be skipped whole
         // stores nothing.
-        if self.bind_eligible(p, compute) {
-            let mut key = captured;
-            if crate::perf_flags::opt_bind_reuse() {
-                let mut roots = std::mem::take(&mut self.bind_spare.roots);
-                copy_roots(&mut roots, self.roots_ref(compute));
-                key.roots = roots;
+        // (With the shape asked before the stage loop, only the lists'
+        // settling is left to ask; a bind that read no key stores none.)
+        if let Some(captured) = captured {
+            let eligible = if shape { self.bind_builts_settled(compute) } else { self.bind_eligible(p, compute) };
+            if eligible {
+                let mut key = captured;
+                if crate::perf_flags::opt_bind_reuse() {
+                    let mut roots = std::mem::take(&mut self.bind_spare.roots);
+                    copy_roots(&mut roots, self.roots_ref(compute));
+                    key.roots = roots;
+                } else {
+                    key.roots = self.roots_ref(compute).clone();
+                }
+                self.bind_cache[ci] = Some(key);
             } else {
-                key.roots = self.roots_ref(compute).clone();
+                self.bind_recycle(captured);
             }
-            self.bind_cache[ci] = Some(key);
-        } else {
-            self.bind_recycle(captured);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {

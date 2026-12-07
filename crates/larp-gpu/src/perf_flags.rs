@@ -163,6 +163,21 @@ pub(crate) fn opt_list_scratch() -> bool {
     env_bool(&ON, "LARP_OPT_LIST_SCRATCH", "table lists: per-table scratch vectors reused")
 }
 
+/// A bind whose pipeline, roots and heaps can never take the bind fast
+/// path (`crate::draw`'s `BindCache`: a stage that reads title memory by
+/// address, a sampler table, a half view's twin...) reads no key for it
+/// and does not look over its table lists for one: those reads could only
+/// miss, and nothing stored them (off: read at every bind, as before).
+#[inline]
+pub(crate) fn opt_bind_shape() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_BIND_SHAPE",
+        "binds that can never take the fast path: no key read, no list scan",
+    )
+}
+
 /// `crate::titleviews::shown` answers from the lock-free copy of the views'
 /// spans before taking the views' lock (off: the lock every time).
 #[inline]
