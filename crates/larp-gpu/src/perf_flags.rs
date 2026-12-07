@@ -69,6 +69,19 @@ pub(crate) fn opt_feed_unlocked() -> bool {
     )
 }
 
+/// A title barrier call's textures are told to the list under one take of
+/// its locks, and its global barriers recorded each once
+/// (`crate::barriers` `title_groups`).
+#[inline]
+pub(crate) fn opt_barrier_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_BARRIER_BATCH",
+        "title barrier calls: textures told in one batch, duplicate global barriers dropped",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

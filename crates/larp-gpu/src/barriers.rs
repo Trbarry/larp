@@ -736,6 +736,34 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Each kept global barrier once: the title states the same sync and
+    /// access pair for each buffer an entry names, and every buffer entry
+    /// becomes a global barrier. The global barriers of one `Barrier` call
+    /// take effect together, in no order among them, so a second copy of
+    /// one orders nothing the first does not. (A call of many entries is
+    /// sorted, the order of the group being of no effect; a short one keeps
+    /// the first of each in place.)
+    fn dedup_kept(&mut self) {
+        let n = self.kept.len();
+        if n < 2 {
+            return;
+        }
+        if n <= 32 {
+            let mut w = 1;
+            for i in 1..n {
+                let g = self.kept[i];
+                if !self.kept[..w].contains(&g) {
+                    self.kept[w] = g;
+                    w += 1;
+                }
+            }
+            self.kept.truncate(w);
+        } else {
+            self.kept.sort_unstable_by_key(|g| (g.sync, g.access));
+            self.kept.dedup();
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1024,6 +1052,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if crate::perf_flags::opt_barrier_batch() {
+            read.dedup_kept();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1041,8 +1072,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        if crate::perf_flags::opt_barrier_batch() {
+            // One take of the list's locks for all the call's textures.
+            let copies = &read.copies;
+            list.stated_all(
+                read.textures
+                    .iter()
+                    .zip(&read.says)
+                    .map(|(texture, &(at, says))| (&copies[at], texture.sub, texture.layout[1], says)),
+            );
+        } else {
+            for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+                list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            }
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1602,5 +1644,45 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    fn g(sync: [u32; 2], access: [u32; 2]) -> Global {
+        Global { sync, access }
+    }
+
+    fn distinct(v: &[Global]) -> Vec<Global> {
+        let mut out: Vec<Global> = Vec::new();
+        for x in v {
+            if !out.contains(x) {
+                out.push(*x);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn each_global_barrier_is_kept_once() {
+        let pairs = [g([1, 2], [3, 4]), g([1, 2], [3, 5]), FULL, g([8, 1], [0, 0])];
+        for n in [0usize, 1, 2, 5, 32, 33, 200] {
+            let mut read = Read::default();
+            read.kept = (0..n).map(|i| pairs[(i * 7 + i / 3) % pairs.len()]).collect();
+            let want = distinct(&read.kept);
+            read.dedup_kept();
+            if n <= 32 {
+                // A short call keeps the first of each, in place.
+                assert_eq!(read.kept, want, "n {n}");
+            } else {
+                let mut got = read.kept.clone();
+                let mut want = want;
+                got.sort_unstable_by_key(|g| (g.sync, g.access));
+                want.sort_unstable_by_key(|g| (g.sync, g.access));
+                assert_eq!(got, want, "n {n}");
+            }
+        }
     }
 }
