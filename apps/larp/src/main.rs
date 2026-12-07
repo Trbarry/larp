@@ -28,6 +28,35 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
+/// bundles it with its default features), whose per-thread heaps keep the
+/// translation workers and the recording threads from queueing on the
+/// system heap's locks. It replaces no `malloc`: only what goes through
+/// Rust's global allocator comes from mimalloc (ours, and the blocks
+/// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
+/// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
+/// keep the system's heaps and `VirtualAlloc`, and no block is freed by an
+/// allocator other than its own. Its memory comes from `VirtualAlloc` with
+/// no fixed address, only a hint from 2 TiB up that falls back to an
+/// address the OS picks when that range is taken, so its blocks normally
+/// lie above 2^40 as the system heap's do: the same exposure, not a
+/// guarantee. Freed pages are scheduled for decommit once
+/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
+/// is checked while the allocator runs or collects, so idle time alone
+/// does not promise the memory back.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// In diagnostics builds every block of ours is counted on its way to
+/// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
+/// `diagnostics` feature selects it: other binaries and the tests, and a
+/// build that turns on just `larp-gpu/diagnostics` (feature unification
+/// included), leave their allocator uncounted and those counters at zero.
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
 #[derive(Parser)]
 #[command(
     name = "larp",
