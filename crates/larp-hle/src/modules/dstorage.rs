@@ -521,7 +521,16 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(|| {
                         crate::modules::placement::background_thread();
-                        work(scheduler)
+                        if std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0") {
+                            // SAFETY: plain current-thread scheduling hint.
+                            unsafe {
+                                windows_sys::Win32::System::Threading::SetThreadPriority(
+                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                );
+                            }
+                        }
+                        work(scheduler);
                     })
                     .is_ok()
             })

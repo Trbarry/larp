@@ -901,6 +901,7 @@ fn workers() -> &'static Workers {
                 // (`wide_run`), so they are on the frame's critical path and
                 // a lesser core only lengthens its wait. (Local build: the
                 // lesser-core pin from #1657 is left out for this pool.)
+                crate::host::set_thread_priority(1);
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
