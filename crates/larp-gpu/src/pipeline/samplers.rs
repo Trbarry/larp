@@ -65,6 +65,11 @@ const TITLE: [Words; 25] = [
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    /// How many of `samplers` are the fixed list ([`listed`]): every run's
+    /// places. 0 when one was refused.
+    listed: usize,
+    /// The forced anisotropy the list was made for (`crate::anisotropy`).
+    level: u32,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -74,34 +79,64 @@ unsafe impl Send for Made {}
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
+fn sampler_of(w: &Words) -> StaticSampler {
+    StaticSampler {
+        filter: w[0],
+        address: [w[1], w[2], w[3]],
+        mip_lod_bias: f32::from_bits(w[4]),
+        max_anisotropy: w[5],
+        comparison: w[6],
+        border: w[7],
+        min_lod: f32::from_bits(w[8]),
+        max_lod: f32::from_bits(w[9]),
+    }
+}
+
+/// The fixed list made at the start: [`TITLE`], then, with a forced
+/// anisotropy (`crate::anisotropy`), the forms of its samplers at that level
+/// not already in it, in [`TITLE`]'s order. Every run with the same level
+/// has the same places.
+fn listed(level: u32) -> Vec<Words> {
+    let mut list = TITLE.to_vec();
+    for w in &TITLE {
+        let up = words(&crate::anisotropy::static_at(level, &sampler_of(w)));
+        if !list.contains(&up) {
+            list.push(up);
+        }
+    }
+    list
+}
+
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let level = crate::anisotropy::level();
+    let list = listed(level);
+    let mut roots = Vec::with_capacity(list.len());
+    for w in &list {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
                 // The places after it would be off: [`places`] then names
                 // every blob for this run alone.
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), listed: 0, level, _roots: roots }));
                 return;
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    tracing::info!(samplers = roots.len(), anisotropy = level, "static samplers: made first, in a fixed order (NVIDIA)");
+    let _ = MADE.set(Mutex::new(Made { listed: list.len(), samplers: list, level, _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
-/// name: a later run never reads the blob. Call before the root signature is
-/// made.
+/// For a sampler not in the fixed list ([`listed`]) the place is this run's
+/// own, and so is the name: a later run never reads the blob. Call before
+/// the root signature is made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
@@ -120,7 +155,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
             made.samplers.len() - 1
         });
         name.extend((place as u32).to_le_bytes());
-        if TITLE.get(place) != Some(&w) {
+        if place >= made.listed {
             name.extend(run().to_le_bytes());
             RUN_OWN.set(true);
         }
@@ -143,17 +178,23 @@ pub(crate) fn take_run_own() -> bool {
 
 /// What [`places`] puts in this run's names, for the identity of the
 /// pipelines' warm manifest (`super::manifest`): nothing where the order does
-/// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
-/// run's own places when it refused one.
+/// not matter, the places of the fixed list ([`listed`], by its forced
+/// anisotropy) when [`prime`] made it whole, or this run's own places when
+/// it refused one.
 pub(crate) fn identity() -> &'static [u8] {
     let Some(made) = MADE.get() else {
         return b"unordered";
     };
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
-        b"title places"
-    } else {
-        b"this run's places"
+    if made.listed == 0 {
+        return b"this run's places";
+    }
+    match made.level {
+        0 => b"title places",
+        2 => b"title places, anisotropy 2",
+        4 => b"title places, anisotropy 4",
+        8 => b"title places, anisotropy 8",
+        _ => b"title places, anisotropy 16",
     }
 }
 
@@ -239,6 +280,25 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    #[test]
+    fn the_list_is_the_titles_then_its_distinct_upgrades() {
+        assert_eq!(listed(0), TITLE);
+        for level in [2, 4, 8, 16] {
+            let list = listed(level);
+            assert!(list.starts_with(&TITLE));
+            let distinct: std::collections::HashSet<_> = list.iter().collect();
+            assert_eq!(distinct.len(), list.len());
+            for w in &TITLE {
+                let up = words(&crate::anisotropy::static_at(level, &sampler(w)));
+                assert!(list.contains(&up), "{level}x form of {w:x?} listed");
+            }
+            assert_eq!(list, listed(level), "deterministic");
+        }
+        // The title's trilinear samplers without a border, and its 2x, 4x
+        // and 8x ones, have 16x forms it does not list.
+        assert!(listed(16).len() > TITLE.len());
     }
 
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the

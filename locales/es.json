@@ -376,6 +376,8 @@
         "setting.taa.label": "Antialiasing temporal",
         "setting.tessellation.about": "Nivel de teselado.",
         "setting.tessellation.label": "Teselado",
+        "setting.anisotropic_filtering.about": "Fuerza el filtrado anisotrópico en los muestreadores trilineales y anisotrópicos del juego (se mantiene su propio nivel si es mayor), para que carreteras y suelos vistos en ángulo se vean nítidos. Los muestreadores de punto, de comparación (sombras), con borde o de un solo nivel no cambian. Cuesta algo de ancho de banda de la tarjeta. Se aplica en el próximo inicio.",
+        "setting.anisotropic_filtering.label": "Filtrado anisotrópico",
         "setting.texture_detail.about": "Texturas por streaming uno o dos niveles más bastas de lo que pide el juego, a cualquier distancia: cada nivel quita unas tres cuartas partes de la memoria de las texturas más cercanas. Para tarjetas cuya memoria se llena (la fila VRAM del panel, F9).",
         "setting.texture_detail.label": "Detalle de texturas",
         "setting.texture_distance_all.about": "Escala de distancia del detalle de texturas, todas.",

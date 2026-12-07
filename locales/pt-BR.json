@@ -374,6 +374,8 @@
         "setting.taa.label": "Anti-aliasing temporal",
         "setting.tessellation.about": "Nível de tesselação.",
         "setting.tessellation.label": "Tesselação",
+        "setting.anisotropic_filtering.about": "Força a filtragem anisotrópica nos amostradores trilineares e anisotrópicos do jogo (o nível próprio é mantido se for maior), para que ruas e pisos vistos de lado fiquem nítidos. Amostradores de ponto, de comparação (sombras), com borda ou de um só nível não mudam. Custa um pouco de largura de banda da placa. Vale a partir do próximo início.",
+        "setting.anisotropic_filtering.label": "Filtragem anisotrópica",
         "setting.texture_detail.about": "Texturas em streaming 1–2 níveis menos detalhadas; cada nível reduz cerca de 75% da VRAM das texturas próximas (veja F9).",
         "setting.texture_detail.label": "Detalhe de textura",
         "setting.texture_distance_all.about": "Escala de distância de detalhe de textura, todas as texturas.",

@@ -378,6 +378,8 @@
         "setting.taa.label": "时间性抗锯齿",
         "setting.tessellation.about": "曲面细分级别。",
         "setting.tessellation.label": "曲面细分",
+        "setting.anisotropic_filtering.about": "对游戏的三线性和各向异性采样器强制使用各向异性过滤（游戏自身级别更高时保留），使斜角看到的道路和地面保持清晰。点采样、比较（阴影）、边框和单级采样器保持不变。会占用少量显存带宽。下次启动时生效。",
+        "setting.anisotropic_filtering.label": "各向异性过滤",
         "setting.texture_detail.about": "将流式纹理整体降低 1 或 2 级：每降 1 级可节省约四分之三的近景显存占用，适合显存吃紧时使用（见 F9 面板 VRAM）。",
         "setting.texture_detail.label": "纹理细节",
         "setting.texture_distance_all.about": "所有纹理的细节距离缩放。",

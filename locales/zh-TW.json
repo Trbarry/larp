@@ -377,6 +377,8 @@
         "setting.taa.label": "時間性反鋸齒",
         "setting.tessellation.about": "曲面細分層級。",
         "setting.tessellation.label": "曲面細分",
+        "setting.anisotropic_filtering.about": "對遊戲的三線性和各向異性取樣器強制使用各向異性過濾（遊戲自身等級較高時保留），使斜角看到的道路和地面保持清晰。點取樣、比較（陰影）、邊框和單級取樣器保持不變。會佔用少量顯示記憶體頻寬。下次啟動時生效。",
+        "setting.anisotropic_filtering.label": "各向異性過濾",
         "setting.texture_detail.about": "將串流紋理整體降低 1 或 2 級：每降 1 級可節省約四分之三的近景視訊記憶體佔用，適合記憶體吃緊時使用（見 F9 面板 VRAM）。",
         "setting.texture_detail.label": "紋理細節",
         "setting.texture_distance_all.about": "所有紋理的細節距離縮放。",

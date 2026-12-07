@@ -51,6 +51,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Forced anisotropic filtering of the title's trilinear and
+    /// anisotropic samplers (`larp_gpu::anisotropy`): 0 off, 2 to 16.
+    Anisotropy,
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
@@ -83,6 +86,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::Anisotropy => Some("off"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -104,6 +108,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::Anisotropy
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => false,
@@ -446,6 +451,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "anisotropic_filtering",
+        page: Page::Picture,
+        label: "Anisotropic filtering",
+        about: "Forces anisotropic filtering on the title's trilinear and anisotropic samplers (its own level is kept when higher), so roads and floors at a grazing angle stay sharp. Point, shadow-comparison, border and single-level samplers are left alone. Costs a little card bandwidth. Takes effect at the next start.",
+        target: Target::Anisotropy,
+        choices: &[c("off", 0.0), c("2x", 2.0), c("4x", 4.0), c("8x", 8.0), c("16x", 16.0)],
+        when: When::Start("samplers and pipelines are made with it as the title makes them"),
+        env: Some("LARP_ANISOTROPY"),
     },
     Setting {
         key: "nvapi_cvv",

@@ -378,6 +378,8 @@
         "setting.taa.label": "Temporales AA",
         "setting.tessellation.about": "Tessellation-Stufe.",
         "setting.tessellation.label": "Tessellation",
+        "setting.anisotropic_filtering.about": "Erzwingt anisotrope Filterung für die trilinearen und anisotropen Sampler des Spiels (ein höherer eigener Wert bleibt), damit Straßen und Böden im flachen Winkel scharf bleiben. Punkt-, Vergleichs- (Schatten), Rand- und Einzelstufen-Sampler bleiben unverändert. Kostet etwas Speicherbandbreite. Wirkt ab dem nächsten Start.",
+        "setting.anisotropic_filtering.label": "Anisotrope Filterung",
         "setting.texture_detail.about": "Gestreamte Texturen 1–2 Stufen gröber anfordern: spart pro Stufe ca. 75% VRAM der nahen Texturen (siehe F9-Panel).",
         "setting.texture_detail.label": "Texturdetail",
         "setting.texture_distance_all.about": "Texturdetail-Distanzskala für alle Texturen.",

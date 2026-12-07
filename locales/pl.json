@@ -374,6 +374,8 @@
         "setting.taa.label": "Wygładzanie TAA",
         "setting.tessellation.about": "Poziom teselacji.",
         "setting.tessellation.label": "Teselacja",
+        "setting.anisotropic_filtering.about": "Wymusza filtrowanie anizotropowe w trójliniowych i anizotropowych samplerach gry (wyższy poziom gry zostaje), aby drogi i podłogi widziane pod kątem pozostały ostre. Samplery punktowe, porównujące (cienie), z obramowaniem lub jednopoziomowe pozostają bez zmian. Kosztuje trochę przepustowości pamięci karty. Działa od następnego uruchomienia.",
+        "setting.anisotropic_filtering.label": "Filtrowanie anizotropowe",
         "setting.texture_detail.about": "Tekstury strumieniowane o jeden lub dwa poziomy niższe, niż żąda gra, na każdej odległości: każdy poziom w dół zmniejsza pamięć karty zajmowaną przez najbliższe tekstury o około trzy czwarte. Dla kart, których pamięć się zapełnia (wiersz VRAM w panelu, F9).",
         "setting.texture_detail.label": "Szczegółowość tekstur",
         "setting.texture_distance_all.about": "Skala zasięgu szczegółów tekstur: wszystkie tekstury.",

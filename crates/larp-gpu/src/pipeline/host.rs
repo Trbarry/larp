@@ -811,8 +811,10 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // At the forced anisotropy, if any (`crate::anisotropy`).
+            let statics = crate::anisotropy::statics(&t.static_samplers);
+            places.extend(super::samplers::places(&host.device, &statics));
+            for (n, s) in statics.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),

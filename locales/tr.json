@@ -375,6 +375,8 @@
         "setting.taa.label": "Zamansal AA (TAA)",
         "setting.tessellation.about": "Mozaikleme (tessellation) seviyesi.",
         "setting.tessellation.label": "Mozaikleme",
+        "setting.anisotropic_filtering.about": "Oyunun üç doğrusal ve anizotropik örnekleyicilerine anizotropik filtreleme uygular (oyunun daha yüksek seviyesi korunur), böylece eğik açıdan görülen yollar ve zeminler net kalır. Nokta, karşılaştırma (gölge), kenarlıklı ve tek seviyeli örnekleyiciler değişmez. Kartın bant genişliğinden biraz harcar. Bir sonraki başlatmada etkili olur.",
+        "setting.anisotropic_filtering.label": "Anizotropik filtreleme",
         "setting.texture_detail.about": "Akış dokularını 1–2 seviye daha düşük ister: her seviye yakın doku VRAM kullanımını yaklaşık %75 azaltır (F9 paneline bakın).",
         "setting.texture_detail.label": "Doku ayrıntısı",
         "setting.texture_distance_all.about": "Tüm dokular için ayrıntı mesafesi ölçeği.",

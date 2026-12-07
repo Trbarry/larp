@@ -378,6 +378,8 @@
         "setting.taa.label": "Anticrénelage TAA",
         "setting.tessellation.about": "Niveau de tessellation.",
         "setting.tessellation.label": "Tessellation",
+        "setting.anisotropic_filtering.about": "Force le filtrage anisotrope sur les échantillonneurs trilinéaires et anisotropes du jeu (son propre niveau est gardé s'il est plus haut) : routes et sols vus de biais restent nets. Les échantillonneurs point, de comparaison (ombres), à bordure ou à un seul niveau ne changent pas. Coûte un peu de bande passante de la carte. Prend effet au prochain démarrage.",
+        "setting.anisotropic_filtering.label": "Filtrage anisotrope",
         "setting.texture_detail.about": "Textures streamées 1 ou 2 niveaux plus bas : réduit d'env. 75% la VRAM des textures proches par niveau (voir F9).",
         "setting.texture_detail.label": "Détail des textures",
         "setting.texture_distance_all.about": "Échelle de distance des détails pour toutes les textures.",
