@@ -9010,6 +9010,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                crate::cardzones::untimed(crate::queues::GRAPHICS, crate::cardzones::UNTIMED_READ);
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
@@ -9159,6 +9160,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
+                crate::cardzones::untimed(crate::queues::GRAPHICS, crate::cardzones::UNTIMED_FETCH);
                 graphics.ExecuteCommandLists(&lists);
                 graphics.Signal(&fence, sent)?;
                 {
@@ -10116,6 +10118,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
+            crate::cardzones::untimed(crate::queues::GRAPHICS, crate::cardzones::UNTIMED_FRAME_GENERATION);
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }

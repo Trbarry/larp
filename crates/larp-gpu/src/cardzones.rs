@@ -494,15 +494,67 @@ pub(crate) struct Sending {
     behind: u8,
 }
 
+/// The last number a [`Sending`] took: submissions are numbered in the order
+/// their lists go to the queues.
+static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
-        static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
+    }
+}
+
+/// Lists of the layer's own that take no timestamps, sent to a host queue
+/// at once ([`untimed`]), by kind (bits): frame generation's (its pictures
+/// made and shown, `crate::host::Host::run_own`), the relay's fetch of card
+/// copies' pieces, a mip level read back.
+pub(crate) const UNTIMED_FRAME_GENERATION: u8 = 1;
+pub(crate) const UNTIMED_FETCH: u8 = 2;
+pub(crate) const UNTIMED_READ: u8 = 4;
+
+/// Per host queue, the untimed lists sent since the last report: the
+/// number of the last submission sent before each ([`SUBMISSIONS`]), and
+/// its kind.
+static UNTIMED: [Mutex<Vec<(u64, u8)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// An untimed list of kind `what` (an `UNTIMED_` bit) is about to go to
+/// host queue `queue`. With the sums on only. Its work is then told apart
+/// in the time between lists ([`between`]): it runs behind the lists of
+/// every submission numbered so far and ahead of those of every later one
+/// (to a submission numbered as its lists go out, and sent after this
+/// list on another thread, it is put ahead of it: rare, and the stretch
+/// it then names was one with such a list around it).
+pub(crate) fn untimed(queue: usize, what: u8) {
+    if times() {
+        let last = SUBMISSIONS.load(Ordering::Relaxed);
+        UNTIMED[queue].lock().unwrap_or_else(|e| e.into_inner()).push((last, what));
+    }
+}
+
+/// Of `untimed` (by the number of the last submission sent before each,
+/// sorted), the kinds of those that ran between the lists of submission
+/// `after` and those of submission `before`: sent after `after`'s and
+/// before `before`'s. 0 where `before` does not follow `after`.
+fn untimed_between(untimed: &[(u64, u8)], after: u64, before: u64) -> u8 {
+    if after == 0 || before <= after {
+        return 0;
+    }
+    let from = untimed.partition_point(|&(last, _)| last < after);
+    untimed[from..].iter().take_while(|&&(last, _)| last < before).fold(0, |kinds, &(_, what)| kinds | what)
+}
+
+/// What the untimed lists of `kinds` (`UNTIMED_` bits) are, for the report.
+fn untimed_name(kinds: u8) -> &'static str {
+    match kinds {
+        UNTIMED_FRAME_GENERATION => "frame generation's lists",
+        UNTIMED_FETCH => "the relay's fetch of card copies",
+        UNTIMED_READ => "a mip level read back",
+        _ => "untimed lists of several kinds",
     }
 }
 
@@ -763,6 +815,10 @@ struct Gaps {
     sent_lead: [Sum; 8],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
+    /// Of all of them, the stretches the layer's untimed lists ran in
+    /// ([`untimed`]), by their kinds (`UNTIMED_` bits): their work, not the
+    /// card idle, is in these.
+    untimed: [Sum; 8],
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
 }
@@ -783,14 +839,32 @@ impl Sum {
 const SENT_LATE_MS: u64 = 1;
 
 /// The time on host queue `queue` since the last report that no landed
-/// list's timestamps cover: each stretch from the end of one list to the
-/// start of the next, in the order of their timestamps, by how the next
-/// came to the queue ([`Gaps`]). The clock at a send is read on the
-/// sending thread before the call that sends, so what the host's own
-/// queueing of the call takes counts as time the queue had the list.
+/// list's timestamps cover ([`gaps_of`]), with the untimed lists sent to it
+/// since ([`untimed`]); those that may still run between lists not landed
+/// yet are kept for the next report.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
 fn between(queue: usize, late: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let mut untimed = std::mem::take(&mut *UNTIMED[queue].lock().unwrap_or_else(|e| e.into_inner()));
+    untimed.sort_by_key(|&(last, _)| last);
+    let gaps = gaps_of(&mut spans, &untimed, late);
+    // Sent behind the lists that reached furthest: between those and lists
+    // that land later.
+    let reached = spans.submission;
+    let mut kept = UNTIMED[queue].lock().unwrap_or_else(|e| e.into_inner());
+    kept.extend(untimed.into_iter().filter(|&(last, _)| last >= reached));
+    gaps
+}
+
+/// Of `spans`, the lists landed since the last report (taken): each
+/// stretch from the end of one list to the start of the next, in the order
+/// of their timestamps, by how the next came to the queue ([`Gaps`]), and
+/// by the untimed lists that ran in it (`untimed`, sorted by the last
+/// submission sent before each: [`untimed_between`]). The clock at a send
+/// is read on the sending thread before the call that sends, so what the
+/// host's own queueing of the call takes counts as time the queue had the
+/// list. `late`: [`SENT_LATE_MS`] in the queue's ticks.
+fn gaps_of(spans: &mut Spans, untimed: &[(u64, u8)], late: u64) -> Gaps {
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
@@ -817,10 +891,21 @@ fn between(queue: usize, late: u64) -> Gaps {
                 }
                 s.start - cut
             };
+            // Untimed lists of the layer's ran in it: their work is in the
+            // stretch, not the card idle.
+            let kinds = untimed_between(untimed, spans.submission, s.sent.submission);
+            if kinds != 0 {
+                gaps.untimed[usize::from(kinds & 7)].add(gap);
+            }
             if had > 0 {
-                match gaps.after.get_mut(spans.last.as_ref()) {
+                let name: Cow<'_, str> = if kinds == 0 {
+                    Cow::Borrowed(spans.last.as_ref())
+                } else {
+                    Cow::Owned(format!("{}, with {} between", spans.last, untimed_name(kinds)))
+                };
+                match gaps.after.get_mut(name.as_ref()) {
                     Some(sum) => sum.add(had),
-                    None => gaps.after.entry(spans.last.as_ref().to_owned()).or_default().add(had),
+                    None => gaps.after.entry(name.into_owned()).or_default().add(had),
                 }
             }
         }
@@ -905,6 +990,9 @@ pub(crate) fn report() {
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
+        for (kinds, s) in gaps.untimed.into_iter().enumerate() {
+            gap(s, format!("{BETWEEN}: stretches holding {} (their work, untimed){tag}", untimed_name(kinds as u8)));
+        }
         // What the read-backs of all the lists took, by those measured.
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         (read.ticks, read.stretches) = (read.ticks * PROBE_EVERY, read.stretches * PROBE_EVERY);
@@ -1021,5 +1109,70 @@ mod name_tests {
             "layer: frame generation's copy of the colour without the interface",
         ];
         assert_eq!(names, wanted);
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::{
+        Cow, Sending, Span, Spans, UNTIMED_FETCH, UNTIMED_FRAME_GENERATION, gaps_of, untimed_between,
+    };
+
+    fn sent(submission: u64, clock: u64) -> Sending {
+        Sending { submission, clock, behind: 0 }
+    }
+
+    fn span(start: u64, end: u64, sending: Sending, last: &'static str) -> Span {
+        Span { start, end, sent: sending, last: Cow::Borrowed(last) }
+    }
+
+    fn spans(landed: Vec<Span>) -> Spans {
+        Spans { spans: landed, reach: 0, last: Cow::Borrowed(""), submission: 0 }
+    }
+
+    #[test]
+    fn untimed_lists_count_between_the_submissions_they_were_sent_between() {
+        // Sent after submission 3's lists, then after 5's.
+        let untimed = [(3, UNTIMED_FRAME_GENERATION), (5, UNTIMED_FETCH)];
+        assert_eq!(untimed_between(&untimed, 3, 4), UNTIMED_FRAME_GENERATION);
+        assert_eq!(untimed_between(&untimed, 2, 3), 0, "sent after 3's lists, not before them");
+        assert_eq!(untimed_between(&untimed, 4, 5), 0);
+        assert_eq!(untimed_between(&untimed, 5, 9), UNTIMED_FETCH);
+        assert_eq!(untimed_between(&untimed, 1, 9), UNTIMED_FRAME_GENERATION | UNTIMED_FETCH);
+        // Lists of one submission, lists out of order, nothing landed before.
+        assert_eq!(untimed_between(&untimed, 3, 3), 0);
+        assert_eq!(untimed_between(&untimed, 6, 3), 0);
+        assert_eq!(untimed_between(&untimed, 0, 4), 0);
+        assert_eq!(untimed_between(&[], 1, 9), 0);
+    }
+
+    #[test]
+    fn a_stretch_holding_frame_generation_is_told_apart_and_named_after_it() {
+        // Submission 1 ends at 100; frame generation's list goes out after
+        // it; submission 2, sent at 50 (long before), begins at 160.
+        // Submission 3, sent at 300 after 2 ended at 200, begins at 310.
+        let mut s = spans(vec![
+            span(0, 100, sent(1, 1), "layer: copies back behind the lists"),
+            span(160, 200, sent(2, 50), "draws"),
+            span(310, 400, sent(3, 300), "draws"),
+        ]);
+        let gaps = gaps_of(&mut s, &[(1, UNTIMED_FRAME_GENERATION)], 10);
+        assert_eq!((gaps.all.ticks, gaps.all.stretches), (60 + 110, 2));
+        let fg = gaps.untimed[usize::from(UNTIMED_FRAME_GENERATION)];
+        assert_eq!((fg.ticks, fg.stretches), (60, 1));
+        assert_eq!(gaps.untimed.iter().map(|s| s.stretches).sum::<u64>(), 1);
+        // The first stretch was sent and not begun: named after the list
+        // ahead of it, with frame generation's.
+        assert_eq!(gaps.sent.ticks, 60 + 10);
+        assert_eq!(gaps.unsent.ticks, 100);
+        let named = gaps
+            .after
+            .get("layer: copies back behind the lists, with frame generation's lists between")
+            .expect("the stretch after the copies back, with frame generation's lists");
+        assert_eq!(named.ticks, 60);
+        assert!(!gaps.after.contains_key("layer: copies back behind the lists"));
+        assert_eq!(gaps.after.get("draws").map(|s| s.ticks), Some(10));
+        // What reached furthest stays for the next report.
+        assert_eq!((s.reach, s.submission), (400, 3));
     }
 }
