@@ -6666,12 +6666,24 @@ fn late_helper() {
     }
 }
 
-/// Sets the current thread's Windows scheduling priority relative to normal
-/// (`+2` = `THREAD_PRIORITY_HIGHEST`, `+1` = `THREAD_PRIORITY_ABOVE_NORMAL`,
-/// `-1` = `THREAD_PRIORITY_BELOW_NORMAL`), unless `LARP_THREAD_PRIORITY=0`.
+/// Returns `true` unless `LARP_THREAD_PRIORITY` is explicitly set to `"0"`.
+fn thread_priority_enabled(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Sets the current thread's Windows scheduling priority relative to normal,
+/// unless `LARP_THREAD_PRIORITY=0`.
+///
+/// Priority tiers by thread group:
+/// - `+2` (`THREAD_PRIORITY_HIGHEST`): `larp-relay`, `larp-land`, `larp-late-wait`,
+///   `larp-value-wait`, `larp-frame-pacer` (submission, fence landing, frame pacing)
+/// - `+1` (`THREAD_PRIORITY_ABOVE_NORMAL`): `larp-textures`, `larp-wide-*`
+///   (texture staging and parallel recording workers)
+/// - ` 0` (`THREAD_PRIORITY_NORMAL`): title threads (unchanged)
+/// - `-1` (`THREAD_PRIORITY_BELOW_NORMAL`): `dstorage *` (background I/O decompression)
 pub(crate) fn set_thread_priority(delta: i32) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0")) {
+    if !*ENABLED.get_or_init(|| thread_priority_enabled(std::env::var_os("LARP_THREAD_PRIORITY").as_deref())) {
         return;
     }
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
@@ -18496,5 +18508,14 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+
+    #[test]
+    fn thread_priority_disable_switch_respects_zero_only() {
+        use std::ffi::OsStr;
+        assert!(thread_priority_enabled(None));
+        assert!(thread_priority_enabled(Some(OsStr::new("1"))));
+        assert!(thread_priority_enabled(Some(OsStr::new(""))));
+        assert!(!thread_priority_enabled(Some(OsStr::new("0"))));
     }
 }
