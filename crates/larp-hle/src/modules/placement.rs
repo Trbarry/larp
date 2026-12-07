@@ -261,7 +261,7 @@ const AUTO_BIND_MIN_LOGICAL_CPUS: u32 = 10;
 const AUTO_BG_MIN_LOGICAL_CPUS: u32 = 2;
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Fast { explicit: bool },
     Title,
