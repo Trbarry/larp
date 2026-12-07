@@ -190,16 +190,21 @@ fn look() -> (Option<Figures>, u64) {
 /// are dropped), and an 8 GB card that went past its budget - a live change
 /// of the upscaler with frame generation on - stayed at a few frames a
 /// second for the rest of the run. The title then sheds the levels through
-/// its own band choice, as for the player's texture detail.
+/// its own band choice, as for the player's texture detail. Read by every
+/// band choice; written by [`auto_drop_step`] from [`AutoDrop`].
 static AUTO_DROP: AtomicU64 = AtomicU64::new(0);
-/// Looks in a row with the use past the budget, and comfortably under it.
-static OVER_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
-static UNDER_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 /// Looks past the budget before a level is taken (about two seconds at
 /// the title's usual rate), and comfortably under it before one is given
 /// back (about half a minute).
 const AUTO_DROP_AFTER: u64 = 45;
 const AUTO_RAISE_AFTER: u64 = 900;
+/// [`AutoDrop`]'s first wait before a level is tried back with the use
+/// between the target and the budget, and the longest its doubling makes.
+const RETRY_FIRST_MS: u64 = 120_000;
+const RETRY_MOST_MS: u64 = 960_000;
+/// Looks after a level is given back in which the use going past the
+/// budget takes it again at once.
+const PROBATION: u64 = 45;
 
 /// Whether the automatic texture drop may act (`LARP_AUTO_TEXTURE_DROP=0`
 /// turns it off).
@@ -213,51 +218,210 @@ fn auto_drop_on() -> bool {
     })
 }
 
+/// Whether the automatic texture drop comes back ([`AutoDrop::recover`]):
+/// a run whose drop went to 1 and then 2 levels kept them for its last 20
+/// minutes, the use between the target and the budget, every such look
+/// starting the count of looks under the target anew. On
+/// (`LARP_AUTO_DROP_RECOVER=0`: as before).
+fn auto_drop_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_AUTO_DROP_RECOVER",
+        "card memory: the automatic texture drop reclaims first, holds in the band, retries with backoff",
+    )
+}
+
+/// What [`AutoDrop::look`] asks of its caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Act {
+    Nothing,
+    /// Give back the free space stranded in the layer's heaps before a
+    /// level is taken (`crate::texheap::reclaim`).
+    Reclaim,
+    /// A level was taken: the levels now; `quick`: the use went past the
+    /// budget again just after a level was given back.
+    Drop { levels: u32, quick: bool },
+    /// A level was given back: the levels now; `comfortably`: after
+    /// [`AUTO_RAISE_AFTER`] looks under the target, else a retry after the
+    /// wait (`wait_ms`).
+    Raise { levels: u32, comfortably: bool, wait_ms: u64 },
+}
+
+/// The automatic texture drop, one look at the card's memory at a time.
+///
+/// Past the budget for [`AUTO_DROP_AFTER`] looks (each look under it takes
+/// one off), the stranded free space of the layer's heaps is reclaimed
+/// first ([`Act::Reclaim`]); past it for as many looks again, a level is
+/// taken. A level is given back after [`AUTO_RAISE_AFTER`] looks under the
+/// target: looks between the target and the budget neither count nor start
+/// the count anew. With the use held in that band the drop would stay for
+/// good (texture heaps are given back only once empty), so a level is also
+/// tried back after a wait ([`RETRY_FIRST_MS`]) with no look past the
+/// budget pending; a drop that follows such a try before the use was
+/// comfortably under the target doubles the wait (to [`RETRY_MOST_MS`]),
+/// and the use going past the budget within [`PROBATION`] looks of a
+/// level given back takes it again at once. Without `recover`, as before:
+/// no reclaim, no retry, and a look in the band starts the count anew.
+#[derive(Debug, Clone)]
+pub(crate) struct AutoDrop {
+    pub(crate) levels: u32,
+    most: u32,
+    recover: bool,
+    over: u64,
+    under: u64,
+    reclaimed: bool,
+    changed_at: u64,
+    wait: u64,
+    /// Looks since a level was given back, within [`PROBATION`].
+    since_raise: Option<u64>,
+    /// The last level given back was a retry, not yet confirmed by a
+    /// stretch under the target.
+    trial: bool,
+}
+
+impl AutoDrop {
+    pub(crate) const fn new(most: u32, recover: bool) -> Self {
+        AutoDrop {
+            levels: 0,
+            most,
+            recover,
+            over: 0,
+            under: 0,
+            reclaimed: false,
+            changed_at: 0,
+            wait: RETRY_FIRST_MS,
+            since_raise: None,
+            trial: false,
+        }
+    }
+
+    /// One look: the use, the budget and the target, at `now_ms`.
+    pub(crate) fn look(&mut self, used: u64, budget: u64, target: u64, now_ms: u64) -> Act {
+        let probation = self.since_raise.take().filter(|&n| n < PROBATION);
+        self.since_raise = probation.map(|n| n + 1);
+        if used > budget {
+            self.under = 0;
+            self.over += 1;
+            if self.recover && probation.is_some() && self.levels < self.most {
+                return self.take_level(now_ms, true);
+            }
+            if self.recover && !self.reclaimed && self.over >= AUTO_DROP_AFTER {
+                self.reclaimed = true;
+                return Act::Reclaim;
+            }
+            let after = if self.recover { 2 * AUTO_DROP_AFTER } else { AUTO_DROP_AFTER };
+            if self.over >= after {
+                self.over = 0;
+                self.reclaimed = false;
+                if self.levels < self.most {
+                    return self.take_level(now_ms, false);
+                }
+            }
+            return Act::Nothing;
+        }
+        self.over = self.over.saturating_sub(1);
+        if self.over == 0 {
+            self.reclaimed = false;
+        }
+        if used < target {
+            self.under += 1;
+        } else if !self.recover {
+            self.under = 0;
+        }
+        if self.levels == 0 {
+            return Act::Nothing;
+        }
+        if self.under >= AUTO_RAISE_AFTER {
+            self.trial = false;
+            return self.give_level(now_ms, true);
+        }
+        if self.recover && self.over == 0 && now_ms.saturating_sub(self.changed_at) >= self.wait {
+            self.trial = true;
+            return self.give_level(now_ms, false);
+        }
+        Act::Nothing
+    }
+
+    fn take_level(&mut self, now_ms: u64, quick: bool) -> Act {
+        if self.trial || quick {
+            self.wait = (self.wait * 2).min(RETRY_MOST_MS);
+        }
+        self.trial = false;
+        self.since_raise = None;
+        self.levels += 1;
+        (self.over, self.under, self.reclaimed, self.changed_at) = (0, 0, false, now_ms);
+        Act::Drop { levels: self.levels, quick }
+    }
+
+    fn give_level(&mut self, now_ms: u64, comfortably: bool) -> Act {
+        self.levels -= 1;
+        if self.levels == 0 && comfortably {
+            self.wait = RETRY_FIRST_MS;
+        }
+        (self.under, self.changed_at, self.since_raise) = (0, now_ms, Some(0));
+        Act::Raise { levels: self.levels, comfortably, wait_ms: self.wait }
+    }
+}
+
+/// The automatic drop's state, under [`LOOK`]'s lock in practice.
+static AUTO: Mutex<Option<AutoDrop>> = Mutex::new(None);
+
+/// Asked of [`look`]'s caller's caller: reclaim the stranded free space
+/// of the layer's heaps (`crate::texheap::reclaim`, at the next
+/// submission).
+static RECLAIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a reclaim was asked since the last call (taken).
+pub(crate) fn take_reclaim() -> bool {
+    RECLAIM.swap(false, Relaxed)
+}
+
 /// One look's step of [`AUTO_DROP`].
 fn auto_drop_step(f: &Figures) {
     if !auto_drop_on() {
         return;
     }
-    let auto = AUTO_DROP.load(Relaxed);
-    if f.used > f.budget {
-        UNDER_IN_A_ROW.store(0, Relaxed);
-        let over = OVER_IN_A_ROW.fetch_add(1, Relaxed) + 1;
-        if over >= AUTO_DROP_AFTER && auto < u64::from(MOST_TEXTURE_DROP) {
-            OVER_IN_A_ROW.store(0, Relaxed);
-            AUTO_DROP.store(auto + 1, Relaxed);
-            tracing::warn!(
-                used_mb = f.used >> 20,
-                budget_mb = f.budget >> 20,
-                levels = auto + 1,
-                "card memory: past the budget for {over} looks in a row, streamed textures taken {} level(s) lower \
-                 by the layer until the use is back under its target (LARP_AUTO_TEXTURE_DROP=0 turns this off)",
-                auto + 1
-            );
-        }
-    } else if f.used < f.target() {
-        // Under the target, not only under the budget: a band of the reserve
-        // between dropping and giving back. Asking for the reserve below the
-        // target as well kept the drop for good, since texture heaps go back
-        // to the system only once empty and the use seldom falls that far.
-        let _ = OVER_IN_A_ROW.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
-        let under = UNDER_IN_A_ROW.fetch_add(1, Relaxed) + 1;
-        if under >= AUTO_RAISE_AFTER && auto > 0 {
-            UNDER_IN_A_ROW.store(0, Relaxed);
-            AUTO_DROP.store(auto - 1, Relaxed);
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let mut auto = AUTO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let auto = auto.get_or_insert_with(|| AutoDrop::new(MOST_TEXTURE_DROP, auto_drop_recover()));
+    let act = auto.look(f.used, f.budget, f.target(), now_ms);
+    AUTO_DROP.store(u64::from(auto.levels), Relaxed);
+    match act {
+        Act::Nothing => {}
+        Act::Reclaim => {
+            RECLAIM.store(true, Relaxed);
             tracing::info!(
                 used_mb = f.used >> 20,
-                target_mb = f.target() >> 20,
-                levels = auto - 1,
-                "card memory: comfortably under the target again, the layer's texture drop is now {} level(s)",
-                auto - 1
+                budget_mb = f.budget >> 20,
+                "card memory: past the budget for {AUTO_DROP_AFTER} looks: the free space stranded in the layer's heaps \
+                 is given back before the streamed textures are taken a level lower"
             );
         }
-    } else {
-        // Between the target and the budget: a look under the budget takes
-        // one off the count of those over it instead of starting it anew, so
-        // a use that hovers about the budget still adds up to a drop.
-        let _ = OVER_IN_A_ROW.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
-        UNDER_IN_A_ROW.store(0, Relaxed);
+        Act::Drop { levels, quick } => tracing::warn!(
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            levels,
+            "card memory: past the budget{}, streamed textures taken {levels} level(s) lower by the layer until the \
+             use is back under its target (LARP_AUTO_TEXTURE_DROP=0 turns this off)",
+            if quick { " again just after a level was given back" } else { "" }
+        ),
+        Act::Raise { levels, comfortably: true, .. } => tracing::info!(
+            used_mb = f.used >> 20,
+            target_mb = f.target() >> 20,
+            levels,
+            "card memory: comfortably under the target again, the layer's texture drop is now {levels} level(s)"
+        ),
+        Act::Raise { levels, comfortably: false, wait_ms } => tracing::info!(
+            used_mb = f.used >> 20,
+            target_mb = f.target() >> 20,
+            budget_mb = f.budget >> 20,
+            levels,
+            "card memory: under the budget for {} s, a level is tried back: the layer's texture drop is now \
+             {levels} level(s) (a drop soon after doubles the wait)",
+            wait_ms / 1000
+        ),
     }
 }
 
@@ -438,4 +602,126 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod auto_drop_tests {
+    use super::{AUTO_DROP_AFTER, AUTO_RAISE_AFTER, Act, AutoDrop, PROBATION, RETRY_FIRST_MS, RETRY_MOST_MS};
+
+    const BUDGET: u64 = 6000;
+    const TARGET: u64 = 5600;
+    const OVER: u64 = 6200;
+    const BAND: u64 = 5800;
+    const UNDER: u64 = 5000;
+
+    /// `n` looks at `used`, a millisecond apart from `*now`: the acts that
+    /// were not [`Act::Nothing`].
+    fn looks(d: &mut AutoDrop, used: u64, n: u64, now: &mut u64) -> Vec<Act> {
+        let mut acts = Vec::new();
+        for _ in 0..n {
+            *now += 1;
+            let act = d.look(used, BUDGET, TARGET, *now);
+            if act != Act::Nothing {
+                acts.push(act);
+            }
+        }
+        acts
+    }
+
+    #[test]
+    fn past_the_budget_reclaims_first_then_takes_a_level() {
+        let mut d = AutoDrop::new(2, true);
+        let mut now = 0;
+        assert_eq!(looks(&mut d, OVER, AUTO_DROP_AFTER - 1, &mut now), vec![]);
+        assert_eq!(looks(&mut d, OVER, 1, &mut now), vec![Act::Reclaim]);
+        assert_eq!(looks(&mut d, OVER, AUTO_DROP_AFTER, &mut now), vec![Act::Drop { levels: 1, quick: false }]);
+        // Each takes its reclaim first, and the drop stops at the most.
+        let acts = looks(&mut d, OVER, 10 * AUTO_DROP_AFTER, &mut now);
+        assert_eq!(acts[..2], [Act::Reclaim, Act::Drop { levels: 2, quick: false }]);
+        assert!(acts[2..].iter().all(|a| *a == Act::Reclaim), "{acts:?}");
+        assert_eq!(d.levels, 2);
+    }
+
+    #[test]
+    fn without_recover_it_is_as_before() {
+        let mut d = AutoDrop::new(2, false);
+        let mut now = 0;
+        assert_eq!(looks(&mut d, OVER, AUTO_DROP_AFTER, &mut now), vec![Act::Drop { levels: 1, quick: false }]);
+        // A look in the band starts the count under the target anew, and
+        // nothing is tried back however long it waits.
+        assert_eq!(looks(&mut d, UNDER, AUTO_RAISE_AFTER - 1, &mut now), vec![]);
+        assert_eq!(looks(&mut d, BAND, 1, &mut now), vec![]);
+        assert_eq!(looks(&mut d, UNDER, AUTO_RAISE_AFTER - 1, &mut now), vec![]);
+        now += 10 * RETRY_MOST_MS;
+        assert_eq!(looks(&mut d, BAND, 10, &mut now), vec![]);
+        assert_eq!(looks(&mut d, UNDER, AUTO_RAISE_AFTER - 1, &mut now), vec![]);
+        assert_eq!(looks(&mut d, UNDER, 1, &mut now), vec![Act::Raise { levels: 0, comfortably: true, wait_ms: RETRY_FIRST_MS }]);
+    }
+
+    #[test]
+    fn the_band_neither_counts_nor_starts_the_count_anew() {
+        let mut d = AutoDrop::new(2, true);
+        let mut now = 0;
+        looks(&mut d, OVER, 2 * AUTO_DROP_AFTER, &mut now);
+        assert_eq!(d.levels, 1);
+        assert_eq!(looks(&mut d, UNDER, AUTO_RAISE_AFTER / 2, &mut now), vec![]);
+        assert_eq!(looks(&mut d, BAND, AUTO_RAISE_AFTER, &mut now), vec![]);
+        let acts = looks(&mut d, UNDER, AUTO_RAISE_AFTER / 2, &mut now);
+        assert!(matches!(acts[..], [Act::Raise { levels: 0, comfortably: true, .. }]), "{acts:?}");
+    }
+
+    #[test]
+    fn a_level_is_tried_back_after_the_wait_and_the_wait_doubles_when_it_fails() {
+        let mut d = AutoDrop::new(2, true);
+        let mut now = 0;
+        looks(&mut d, OVER, 2 * AUTO_DROP_AFTER, &mut now);
+        assert_eq!(d.levels, 1);
+        // In the band: nothing until the wait has passed.
+        assert_eq!(looks(&mut d, BAND, 100, &mut now), vec![]);
+        now += RETRY_FIRST_MS;
+        assert_eq!(looks(&mut d, BAND, 1, &mut now), vec![Act::Raise { levels: 0, comfortably: false, wait_ms: RETRY_FIRST_MS }]);
+        // Past the budget a while later (out of probation): reclaim, then
+        // the level again, and the next try waits twice as long.
+        looks(&mut d, BAND, PROBATION, &mut now);
+        let acts = looks(&mut d, OVER, 2 * AUTO_DROP_AFTER, &mut now);
+        assert_eq!(acts, vec![Act::Reclaim, Act::Drop { levels: 1, quick: false }]);
+        now += RETRY_FIRST_MS;
+        assert_eq!(looks(&mut d, BAND, 10, &mut now), vec![]);
+        now += RETRY_FIRST_MS;
+        assert_eq!(looks(&mut d, BAND, 1, &mut now), vec![Act::Raise { levels: 0, comfortably: false, wait_ms: 2 * RETRY_FIRST_MS }]);
+    }
+
+    #[test]
+    fn past_the_budget_in_probation_takes_the_level_back_at_once_and_doubles_the_wait() {
+        let mut d = AutoDrop::new(2, true);
+        let mut now = 0;
+        looks(&mut d, OVER, 2 * AUTO_DROP_AFTER, &mut now);
+        now += RETRY_FIRST_MS;
+        looks(&mut d, BAND, 1, &mut now);
+        assert_eq!(d.levels, 0);
+        assert_eq!(looks(&mut d, BAND, PROBATION / 2, &mut now), vec![]);
+        assert_eq!(looks(&mut d, OVER, 1, &mut now), vec![Act::Drop { levels: 1, quick: true }]);
+        // The wait doubles each time, to its most.
+        for _ in 0..10 {
+            now += RETRY_MOST_MS;
+            looks(&mut d, BAND, 1, &mut now);
+            looks(&mut d, OVER, 1, &mut now);
+        }
+        assert_eq!(d.levels, 1);
+        now += RETRY_MOST_MS;
+        assert_eq!(looks(&mut d, BAND, 1, &mut now), vec![Act::Raise { levels: 0, comfortably: false, wait_ms: RETRY_MOST_MS }]);
+    }
+
+    #[test]
+    fn hovering_about_the_budget_still_adds_up_to_a_drop() {
+        let mut d = AutoDrop::new(2, true);
+        let mut now = 0;
+        let mut acts = Vec::new();
+        for _ in 0..4 * AUTO_DROP_AFTER {
+            acts.extend(looks(&mut d, OVER, 2, &mut now));
+            acts.extend(looks(&mut d, BAND, 1, &mut now));
+        }
+        assert!(acts.contains(&Act::Reclaim), "{acts:?}");
+        assert!(acts.contains(&Act::Drop { levels: 1, quick: false }), "{acts:?}");
+    }
 }
