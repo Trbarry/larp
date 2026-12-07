@@ -494,6 +494,10 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Pipelines (`pso.as_raw()`) already passed to `list.used_pipeline` on the
+    /// current `list.id()` so repeated pipeline switches skip `HostList::pipelines`
+    /// mutex locking and string hashing.
+    noted_pipelines: (u64, Vec<usize>),
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -2284,7 +2288,10 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            noted_pipelines,
         } = self;
+        noted_pipelines.0 = 0;
+        noted_pipelines.1.clear();
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -3210,10 +3217,19 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            let pso_raw = p.pso.as_raw() as usize;
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            self.host_pipeline = pso_raw;
+            let list_id = list.id();
+            if self.noted_pipelines.0 != list_id {
+                self.noted_pipelines.0 = list_id;
+                self.noted_pipelines.1.clear();
+            }
+            if !self.noted_pipelines.1.contains(&pso_raw) {
+                self.noted_pipelines.1.push(pso_raw);
+                list.used_pipeline(&p.name);
+            }
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
@@ -5991,16 +6007,15 @@ impl State {
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    if ready.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
                         && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
+                        ready = self.seen.ready(list, n, kind, texture);
                     }
-                    // Owed at its next read unless the list's bits say the
-                    // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
