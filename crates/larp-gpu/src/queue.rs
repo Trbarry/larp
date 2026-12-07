@@ -295,6 +295,7 @@ thread_local! {
     static ON_ASYNC_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn has_pending_async_work() -> bool {
     pending_async_work() > 0
