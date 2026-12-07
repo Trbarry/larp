@@ -15538,13 +15538,13 @@ impl Meter {
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
-            crate::bus::line(line_frames);
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
+            crate::bus::line(line_frames);
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(line_frames);
