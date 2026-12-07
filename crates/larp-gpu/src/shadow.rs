@@ -1770,6 +1770,15 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// perso: the host buffer's GPU address, `buffer.GetGPUVirtualAddress()`
+    /// as asked once at the copy's making (every copy is made with the
+    /// address of its own buffer, [`Shadow::new`], and neither changes):
+    /// what a bind takes a view's offset in the buffer from with no call
+    /// into the host (`LARP_OPT_BIND_REFS`).
+    pub(crate) fn base_gpu(&self) -> u64 {
+        self.gpu
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)

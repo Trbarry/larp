@@ -123,6 +123,38 @@ pub(crate) fn opt_bind_reuse() -> bool {
     env_bool(&ON, "LARP_OPT_BIND_REUSE", "bind cache key buffers reused")
 }
 
+/// perso 2026-12-07: a bind's root views (`draw::State::bind`) take no
+/// count on the host copy they find (the memo's lent answer, as root
+/// constant views already did: the fed heap's one copy is every recording
+/// thread's), make no call into the host for a copy's GPU base (the copy
+/// keeps it), and give a view in a block the list handed out without a
+/// count on the block's buffer (one look through the blocks, not two).
+#[inline]
+pub(crate) fn opt_bind_refs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_BIND_REFS", "bind root views: no copy counts, no host calls for bases")
+}
+
+/// perso 2026-12-07: a bind that sets a pipeline skips the list's lock
+/// (`HostList::keep_pair`) when that list (by its number since its reset)
+/// already keeps the pipeline and its root signature.
+#[inline]
+pub(crate) fn opt_bind_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_BIND_KEPT", "bind: pipelines the list keeps already, no lock")
+}
+
+/// perso 2026-12-07: whether every persistent table list of a state is
+/// settled (`draw::State::bind_builts_settled`) is kept up to date from
+/// the lists a bind touched, not found by a walk of them all at every
+/// bind; and a bind's eligibility for the fast path looks at its stages
+/// before the lists.
+#[inline]
+pub(crate) fn opt_bind_settled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_BIND_SETTLED", "bind fast path: persistent lists' settledness tracked")
+}
+
 /// A table list's build reads each entry's record once for its two looks
 /// (`crate::draw`'s `bytes_word` and `list_entry`), and takes whether a
 /// staged view is of a texture from the key it was found by
