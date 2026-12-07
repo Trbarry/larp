@@ -57,9 +57,49 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
+/// The last answer said: the preference asked with, and the luminances
+/// given (none for SDR). The title asks again at every apply of its display
+/// settings, several times a second while its map is open (226 times in
+/// 68 s in one run), always for the same answer.
+static SAID: std::sync::Mutex<Option<(u32, Option<[u32; 3]>)>> = std::sync::Mutex::new(None);
+/// Questions answered since the start.
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether this answer is to be said: one not said yet, or every one with
+/// `LARP_HDR_QUERY_QUIET=0` (as before).
+fn first_time(preference: u32, info: Option<[f32; 3]>) -> bool {
+    static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let quiet = *QUIET.get_or_init(|| {
+        let on = std::env::var("LARP_HDR_QUERY_QUIET")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "perf: HDR mode questions answered as the first, said once (LARP_HDR_QUERY_QUIET)");
+        on
+    });
+    if !quiet {
+        return true;
+    }
+    let key = (preference, info.map(|i| i.map(f32::to_bits)));
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said == Some(key) {
+        if asked >= 64 && asked.is_power_of_two() {
+            tracing::info!(asked, "HDR mode: asked again by the title, the same answer (said once)");
+        }
+        return false;
+    }
+    *said = Some(key);
+    true
+}
+
 /// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
+/// The display's answer is the one found at the first question
+/// (`larp_gpu::hdr::display_info`): the swap chain's colour space is set
+/// from it once too, so a change of the Windows display's HDR mode takes a
+/// restart.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
+    let display = larp_gpu::hdr::display_info();
+    let say = first_time(preference, display);
+    if let Some([min, max, max_full]) = display {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.
@@ -68,10 +108,14 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
                 out.write([min, max, max_full]);
             }
         }
-        tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        if say {
+            tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        }
         return 1;
     }
-    tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
+    if say {
+        tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
+    }
     2
 }
 

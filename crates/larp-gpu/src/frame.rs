@@ -53,6 +53,15 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    // The interval the clock already has: the title sets it again at every
+    // apply of its display settings (several times a second while its map
+    // is open), and starting the clock anew there moved the next tick up to
+    // a whole interval later each time, a frame held for nothing. Kept
+    // unless `LARP_KEEP_FRAME_CLOCK=0`.
+    if crate::perf_flags::keep_frame_clock() && clock().as_ref().is_some_and(|c| c.interval == interval) {
+        tracing::debug!(?interval, "frame interval: asked by the title again, the clock kept");
+        return S_OK;
+    }
     tracing::info!(?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST

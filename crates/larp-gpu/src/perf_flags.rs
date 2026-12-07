@@ -332,6 +332,15 @@ pub(crate) fn defer_worker() -> bool {
     defer_mode() == 3
 }
 
+/// The title's frame interval set again at the value the clock has leaves
+/// the clock's ticks where they are (`crate::frame`, `set_interval`)
+/// instead of starting it anew from that moment.
+#[inline]
+pub(crate) fn keep_frame_clock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_KEEP_FRAME_CLOCK", "frame clock kept when the title sets the same interval again")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{defer_mode_of, flag_on};
