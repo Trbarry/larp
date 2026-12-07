@@ -381,6 +381,10 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
+    /// Sent at the front of the submission's own `ExecuteCommandLists`,
+    /// ahead of title list 0 and its sync and prelude lists
+    /// ([`layer_prepend`], `LARP_COALESCE_SENDS`).
+    prepended: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
@@ -420,11 +424,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, prepended: false, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -611,8 +616,51 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), run_rank(l.ahead, l.prepended)));
     layers
+}
+
+/// Where a layer list runs among those placed before the same title list:
+/// the sends ahead first, then the lists at the front of the submission's
+/// own call ([`layer_prepend`]), then the others.
+fn run_rank(ahead: bool, prepended: bool) -> u8 {
+    if ahead {
+        0
+    } else if prepended {
+        1
+    } else {
+        2
+    }
+}
+
+/// `list`, recorded by [`layer`] with `ahead` false, goes at the front of
+/// its submission's `ExecuteCommandLists` (`LARP_COALESCE_SENDS`), ahead
+/// of title list 0 and its sync and prelude lists.
+pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.ahead) {
+            (layer.at, layer.queue, layer.prepended) = (Some(0), queue, true);
+        }
+    });
+}
+
+/// The lists [`layer_prepend`] placed went to the graphics queue in a call
+/// of their own after all (`crate::host` `flush_prelude_sends`): sends
+/// ahead, sent now.
+pub(crate) fn layers_flush_prepended(host: &crate::host::Host, queue: usize) {
+    if !on() {
+        return;
+    }
+    let sent = if times() { Sending::now(host, queue) } else { Sending::default() };
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut().filter(|x| x.prepended) {
+            (layer.ahead, layer.prepended, layer.at, layer.queue, layer.sent) = (true, false, None, queue, sent);
+        }
+    });
 }
 
 /// At the end of a submission waited for at once, once it has run: the
@@ -1115,7 +1163,7 @@ mod name_tests {
 #[cfg(test)]
 mod gap_tests {
     use super::{
-        Cow, Sending, Span, Spans, UNTIMED_FETCH, UNTIMED_FRAME_GENERATION, gaps_of, untimed_between,
+        Cow, Sending, Span, Spans, UNTIMED_FETCH, UNTIMED_FRAME_GENERATION, gaps_of, run_rank, untimed_between,
     };
 
     fn sent(submission: u64, clock: u64) -> Sending {
@@ -1174,5 +1222,12 @@ mod gap_tests {
         assert_eq!(gaps.after.get("draws").map(|s| s.ticks), Some(10));
         // What reached furthest stays for the next report.
         assert_eq!((s.reach, s.submission), (400, 3));
+    }
+
+    #[test]
+    fn helper_lists_at_the_front_of_the_call_run_after_the_sends_ahead_and_before_the_rest() {
+        let mut ranks = [run_rank(false, false), run_rank(false, true), run_rank(true, false)];
+        ranks.sort_unstable();
+        assert_eq!(ranks, [run_rank(true, false), run_rank(false, true), run_rank(false, false)]);
     }
 }

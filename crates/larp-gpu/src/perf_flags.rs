@@ -176,6 +176,24 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// The layer's helper lists ahead of an asynchronous graphics submission
+/// (`object_send`, `mips_send`, `texture_drain`, the readback objects' bytes
+/// up) go to the card in the submission's own `ExecuteCommandLists`, in
+/// front of its lists, not each in a call of its own
+/// (`crate::host` `PreludeSends`; port of larpcity/larp#2581, its switch
+/// name kept). Off unless `LARP_COALESCE_SENDS` is set: it moves those
+/// copies later on the queue (behind the copy queue's wait, at the end of
+/// the preparing) and puts barriers where the call boundary ordered them.
+#[inline]
+pub(crate) fn opt_coalesce_sends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(
+        &ON,
+        "LARP_COALESCE_SENDS",
+        "helper lists ahead of a graphics submission sent in its ExecuteCommandLists",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
