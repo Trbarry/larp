@@ -1587,4 +1587,75 @@ mod gpu {
             });
         }
     }
+
+    /// `v_cvt_f16_f32` (nearest even, MODE's default) on the host GPU and
+    /// WARP against IEEE round-to-nearest-even on the bits: every f16 value,
+    /// the halfway points to its neighbours and one f32 ulp either side
+    /// (both signs, a stride of them), the overflow and denormal edges,
+    /// f32 denormals (zero) and NaNs. With `LARP_NATIVE_F16_RNE=1` in the
+    /// environment it checks that lowering ([`super::super::native_f16_rne`]):
+    /// a NaN is then only checked to stay a NaN (the f32 adder the lowering
+    /// rounds with may give the host's own NaN, not the console's payload).
+    #[test]
+    fn cvt_f16_f32_rounds_to_nearest_even_on_gpu() {
+        fn reference(x: u32) -> u32 {
+            let sign = (x >> 16) & 0x8000;
+            let a = x & 0x7FFF_FFFF;
+            if a > 0x7F80_0000 {
+                return sign | 0x7E00 | ((a >> 13) & 0x3FF);
+            }
+            if a >= 0x477F_F000 {
+                return sign | 0x7C00;
+            }
+            if a < 0x3880_0000 {
+                let v = f64::from(f32::from_bits(a)) * f64::from(1u32 << 24);
+                return sign | v.round_ties_even() as u32;
+            }
+            let (m, e) = (a & 0x007F_FFFF, (a >> 23) - 112);
+            let mut h = (e << 10) | (m >> 13);
+            let rest = m & 0x1FFF;
+            if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+                h += 1;
+            }
+            sign | h
+        }
+        fn half_value(h: u32) -> f32 {
+            if h < 0x400 {
+                return h as f32 * 2f32.powi(-24);
+            }
+            if h >= 0x7C00 {
+                return 65536.0;
+            }
+            (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi((h >> 10) as i32 - 15)
+        }
+        let mut xs = Vec::new();
+        for h in (0u32..0x7C00).step_by(3) {
+            let (lo, hi) = (half_value(h), half_value(h + 1));
+            let mid = ((f64::from(lo) + f64::from(hi)) / 2.0) as f32;
+            for b in [lo.to_bits(), mid.to_bits()] {
+                for x in [b.wrapping_sub(1), b, b + 1] {
+                    xs.extend([x, x | 0x8000_0000]);
+                }
+            }
+        }
+        for x in [
+            0, 1, 0x007F_FFFF, 0x0080_0000, 0x3380_0000, 0x3880_0000, 0x387F_FFFF, 0x477F_E000, 0x477F_EFFF,
+            0x477F_F000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FC0_2000, 0x7FFF_FFFF,
+        ] {
+            xs.extend([x, x | 0x8000_0000]);
+        }
+        let native = super::super::native_f16_rne();
+        // v_mov_b32 v0, 0; v_cvt_f16_f32 v0, v1
+        let shader = build_valu_cs(&[vop1(0x001, 0, 128), vop1(0x00a, 0, vgpr(1))]);
+        let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        run_cases(&shader, &cases, |backend, [x, ..], got| {
+            let (got, want) = (got & 0xFFFF, reference(x));
+            let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+            if native && nan(want) {
+                assert!(nan(got), "{backend}: {x:#010x} -> {got:#06x}, want a NaN");
+            } else {
+                assert_eq!(got, want, "{backend} (native {native}): {x:#010x} -> {got:#06x}, want {want:#06x}");
+            }
+        });
+    }
 }
