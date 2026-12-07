@@ -1715,6 +1715,22 @@ impl Store {
         }
     }
 
+    /// The kept texture of `name` leaves the store (counted) if it lies in
+    /// one of the heaps `from` (being emptied, [`compact`]): whether it did.
+    fn drop_kept(&mut self, name: Name, from: &std::collections::HashSet<usize>) -> bool {
+        let Some(s) = self.by_name.get(&name) else { return false };
+        if s.users != 0 || !s.hosted.made().and_then(crate::texheap::heap_of).is_some_and(|(h, _)| from.contains(&h)) {
+            return false;
+        }
+        let since = s.since;
+        let Some(s) = self.by_name.remove(&name) else { return false };
+        self.kept.remove(&since);
+        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        add(DROPPED, 1);
+        add(DROPPED_BYTES, s.bytes);
+        true
+    }
+
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
@@ -1792,9 +1808,276 @@ pub(crate) fn kept_bytes() -> u64 {
 }
 
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`), and the heaps' upkeep ([`upkeep`]).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+    upkeep();
+}
+
+/// Whether the streamed textures' heaps are compacted ([`compact`]).
+/// Off unless `LARP_TEX_DEFRAG` is set (and not 0): it moves textures the
+/// title shows through the path a change of their levels takes (a copy on
+/// the card, the handle's texture exchanged, its slots made again after
+/// the copy), which no run has exercised for this yet.
+fn defrag_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_opt_in(
+        &ON,
+        "LARP_TEX_DEFRAG",
+        "texture heaps compacted: textures of their emptiest heaps moved into the others",
+    )
+}
+
+/// Whether the empty heap each pool of the streamed textures keeps is given
+/// back while the use is over the target, and at the budget's reclaim
+/// (`crate::cardmem` `Act::Reclaim`). On (`LARP_TEX_TRIM=0` turns it off).
+fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TEX_TRIM", "texture heaps: the pools' empty heaps given back over the target")
+}
+
+/// Frames between two looks at the heaps' fill ([`compact`], [`upkeep`]).
+const LOOK_EVERY: u64 = 30;
+/// The free space stranded in the heaps from which they are compacted
+/// with the use under the target.
+const STRANDED_LEAST: u64 = 128 << 20;
+/// The bytes of textures moved a frame at most.
+const MOVED_A_FRAME: u64 = 48 << 20;
+
+/// What may move out of a heap being emptied.
+#[derive(Clone, Copy, Debug)]
+enum Movable {
+    /// A handle's texture, shown by it alone.
+    Shown(u64),
+    /// A kept texture of the store: dropped.
+    Kept(Name),
+}
+
+#[derive(Default)]
+struct Compaction {
+    /// The frame of the last look at the heaps.
+    looked: u64,
+    /// What is still to move, and the heaps it leaves.
+    work: Vec<Movable>,
+    from: std::collections::HashSet<usize>,
+    /// Since the last line: textures moved and their bytes, kept textures
+    /// dropped, moves given up for want of room elsewhere, heaps' bytes
+    /// given back by the trim; and when the line was said.
+    moved: u64,
+    moved_bytes: u64,
+    dropped: u64,
+    no_room: u64,
+    trimmed: u64,
+    said: Option<std::time::Instant>,
+}
+
+static COMPACTION: Mutex<Option<Compaction>> = Mutex::new(None);
+
+/// Of the heaps `sparse` (each `(heap, bytes, taken, movable)`: the bytes
+/// of what in it can move), those to empty: every piece of them can move,
+/// emptiest first, while what they hold fits in half the free space of the
+/// other heaps (`stranded` in all). Pure, for the tests.
+fn heaps_to_empty(mut sparse: Vec<(usize, u64, u64, u64)>, stranded: u64) -> Vec<usize> {
+    sparse.retain(|&(_, size, taken, movable)| taken > 0 && taken * 2 <= size && movable >= taken);
+    sparse.sort_by(|a, b| (u128::from(a.2) * u128::from(b.1)).cmp(&(u128::from(b.2) * u128::from(a.1))));
+    let freed: u64 = sparse.iter().map(|&(_, size, taken, _)| size - taken).sum();
+    let room = stranded.saturating_sub(freed) / 2;
+    let mut taken = 0;
+    let mut chosen = Vec::new();
+    for (heap, _, t, _) in sparse {
+        if taken + t > room {
+            break;
+        }
+        taken += t;
+        chosen.push(heap);
+    }
+    chosen
+}
+
+/// The heaps' upkeep at a submission: the pools' empty heaps given back
+/// ([`trim_on`]) while the use is over the target and at a reclaim the
+/// budget asks for, and the compaction ([`defrag_on`]).
+fn upkeep() {
+    let reclaim = crate::cardmem::take_reclaim();
+    let frame = crate::frame::current();
+    let mut g = COMPACTION.lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.get_or_insert_with(Compaction::default);
+    let look = reclaim || frame >= c.looked + LOOK_EVERY;
+    if look {
+        c.looked = frame;
+        let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+        if trim_on() && (over || reclaim) {
+            c.trimmed += crate::texheap::trim();
+        }
+        if defrag_on() && c.work.is_empty() {
+            choose(c, over || reclaim);
+        }
+    }
+    if !c.work.is_empty() {
+        compact(c);
+    }
+    let due = c.said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10));
+    if due && (c.moved + c.dropped + c.no_room > 0 || c.trimmed > 0) {
+        let (_, all, taken) = crate::texheap::heaps();
+        tracing::info!(
+            "texture heaps: {} textures moved out of their emptiest heaps ({} MB copied on the card), {} kept textures \
+             dropped from them, {} moves given up for want of room, {} MB of empty heaps given back; now {} MB free in \
+             {} MB of heaps holding textures (LARP_TEX_DEFRAG, LARP_TEX_TRIM)",
+            c.moved,
+            c.moved_bytes >> 20,
+            c.dropped,
+            c.no_room,
+            c.trimmed >> 20,
+            all.saturating_sub(taken) >> 20,
+            all >> 20,
+        );
+        (c.moved, c.moved_bytes, c.dropped, c.no_room, c.trimmed) = (0, 0, 0, 0, 0);
+        c.said = Some(std::time::Instant::now());
+    }
+}
+
+/// Chooses the heaps to empty ([`heaps_to_empty`]) and what moves out of
+/// them, if their free space is past [`STRANDED_LEAST`] or `urgent`.
+fn choose(c: &mut Compaction, urgent: bool) {
+    let (heaps, all, taken) = crate::texheap::heaps();
+    let stranded = all.saturating_sub(taken);
+    if stranded < STRANDED_LEAST && !urgent {
+        return;
+    }
+    let sparse: HashMap<usize, crate::texheap::HeapUse> =
+        heaps.into_iter().filter(|h| h.taken * 2 <= h.size).map(|h| (h.heap, h)).collect();
+    if sparse.is_empty() {
+        return;
+    }
+    let mut movable: HashMap<usize, (u64, Vec<Movable>)> = HashMap::new();
+    with_mips(|m| {
+        for (index, slot) in m.slots.iter().enumerate() {
+            let Some(r) = &slot.record else { continue };
+            let Some((_, _, shown)) = r.shown.as_ref().filter(|_| may_move(r, &m.store)) else { continue };
+            let Some((heap, size)) = shown.made().and_then(crate::texheap::heap_of) else { continue };
+            if sparse.contains_key(&heap) {
+                let e = movable.entry(heap).or_default();
+                e.0 += size;
+                e.1.push(Movable::Shown(handle_of(index as u32, slot.generation)));
+            }
+        }
+        for (name, s) in &m.store.by_name {
+            if s.users != 0 {
+                continue;
+            }
+            let Some((heap, size)) = s.hosted.made().and_then(crate::texheap::heap_of) else { continue };
+            if sparse.contains_key(&heap) {
+                let e = movable.entry(heap).or_default();
+                e.0 += size;
+                e.1.push(Movable::Kept(*name));
+            }
+        }
+    });
+    let chosen = heaps_to_empty(
+        sparse.values().map(|h| (h.heap, h.size, h.taken, movable.get(&h.heap).map_or(0, |m| m.0))).collect(),
+        stranded,
+    );
+    for heap in chosen {
+        if let Some((_, what)) = movable.remove(&heap) {
+            c.work.extend(what);
+            c.from.insert(heap);
+        }
+    }
+}
+
+/// Whether `r`'s texture may move: a mip handle's, complete, with no change
+/// open, read by no CPU, shown by it alone.
+fn may_move(r: &Record, store: &Store) -> bool {
+    let Some((_, _, shown)) = &r.shown else { return false };
+    r.loaded.is_none()
+        && !r.range.cpu_read
+        && r.changes.is_empty()
+        && r.shown_whole
+        && r.shown_name.and_then(|n| store.by_name.get(&n)).is_none_or(|s| !Arc::ptr_eq(&s.hosted, shown) || s.users == 1)
+}
+
+/// Moves up to [`MOVED_A_FRAME`] bytes of `c`'s work.
+fn compact(c: &mut Compaction) {
+    let mut bytes = 0;
+    while bytes < MOVED_A_FRAME {
+        let Some(what) = c.work.pop() else { break };
+        match what {
+            Movable::Kept(name) => {
+                if with_mips(|m| m.store.drop_kept(name, &c.from)) {
+                    c.dropped += 1;
+                }
+            }
+            Movable::Shown(handle) => match with_mips(|m| relocate(m, handle, &c.from)) {
+                Moved::Yes(b) => {
+                    bytes += b;
+                    c.moved += 1;
+                    c.moved_bytes += b;
+                }
+                Moved::NoRoom => {
+                    c.no_room += 1;
+                    c.work.clear();
+                }
+                Moved::No => {}
+            },
+        }
+    }
+    if c.work.is_empty() {
+        c.from.clear();
+    }
+}
+
+enum Moved {
+    Yes(u64),
+    /// The other heaps had no room for it: the compaction stops.
+    NoRoom,
+    No,
+}
+
+/// Moves `handle`'s texture, if it still may ([`may_move`]) and lies in one
+/// of the heaps `from`, into a texture placed in another heap with room:
+/// every level copied on the card, then the texture exchanged as a change
+/// of its levels exchanges it ([`exchange`]); the old one goes when the
+/// copy and the slots and lists that hold it let go.
+fn relocate(m: &mut Mips, handle: u64, from: &std::collections::HashSet<usize>) -> Moved {
+    let Ok(r) = record_in(&mut m.slots, handle) else { return Moved::No };
+    if !may_move(r, &m.store) {
+        return Moved::No;
+    }
+    let Some((first, shape, old)) = r.shown.clone() else { return Moved::No };
+    let Some((heap, _)) = old.made().and_then(crate::texheap::heap_of) else { return Moved::No };
+    if !from.contains(&heap) {
+        return Moved::No;
+    }
+    let Some(new) = Hosted::for_handle(&shape) else { return Moved::No };
+    let placed = crate::texheap::never_grow(|| new.texture(crate::texevents::Maker::Drain).is_some());
+    match new.made().and_then(crate::texheap::heap_of) {
+        Some((to, _)) if placed && !from.contains(&to) => {}
+        _ => return Moved::NoRoom,
+    }
+    let layout = shape.layout();
+    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let mut subresources = Vec::new();
+    let mut bytes = 0;
+    for level in first..layout.desc.mips {
+        for slice in 0..slices {
+            let (Some(src), Some(dst)) = (subresource(&shape, &old, level, slice), subresource(&shape, &new, level, slice)) else {
+                return Moved::No;
+            };
+            subresources.push((src, dst));
+            bytes += footprint(new.desc(), dst).map_or(0, |f| f.3);
+        }
+    }
+    if subresources.is_empty() {
+        return Moved::No;
+    }
+    add(CARD_COPIES, subresources.len() as u64);
+    add(CARD_BYTES, bytes);
+    exchange(handle, r, first, shape.clone(), new.clone(), vec![Op::Copy { from: old.clone(), into: new.clone(), subresources }]);
+    if let Some(s) = r.shown_name.and_then(|n| m.store.by_name.get_mut(&n)).filter(|s| Arc::ptr_eq(&s.hosted, &old)) {
+        s.hosted = new.clone();
+    }
+    r.shown = Some((first, shape, new));
+    Moved::Yes(bytes)
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2788,5 +3071,34 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::heaps_to_empty;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn only_heaps_whose_every_piece_moves_are_emptied_emptiest_first_within_the_room_elsewhere() {
+        let heaps = vec![
+            // A quarter full, all of it movable.
+            (1, 32 * MB, 8 * MB, 8 * MB),
+            // An eighth full, all movable: the emptiest.
+            (2, 32 * MB, 4 * MB, 4 * MB),
+            // Half full but something in it cannot move.
+            (3, 32 * MB, 16 * MB, 12 * MB),
+            // More than half full: not sparse.
+            (4, 32 * MB, 20 * MB, 20 * MB),
+            // Empty: the trim's, not the compaction's.
+            (5, 32 * MB, 0, 0),
+        ];
+        // Free elsewhere: 400 MB stranded less what 1 and 2 hold free.
+        assert_eq!(heaps_to_empty(heaps.clone(), 400 * MB), vec![2, 1]);
+        // Room for the emptiest alone: half of (60 - 52) MB = 4 MB.
+        assert_eq!(heaps_to_empty(heaps.clone(), 60 * MB), vec![2]);
+        // No room at all.
+        assert_eq!(heaps_to_empty(heaps, 52 * MB), Vec::<usize>::new());
     }
 }
