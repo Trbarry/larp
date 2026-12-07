@@ -19,6 +19,8 @@ use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
+mod cache;
+
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -322,8 +324,8 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
+                Some(Stream { decoder: Some(d), converter: None, cursor }) => {
+                    process(d, cursor, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
@@ -388,6 +390,8 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
+    /// The decoder's place among the packets kept decoded (`cache`).
+    cursor: cache::Cursor,
 }
 
 impl Stream {
@@ -401,7 +405,7 @@ impl Stream {
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        Some(Stream { decoder, converter, cursor: cache::Cursor::new(channels) })
     }
 
     /// Back to as activated: the decoder and the converter, or with
@@ -409,6 +413,7 @@ impl Stream {
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
             let _ = d.reset_state();
+            self.cursor.reset(d.channels());
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -446,6 +451,7 @@ impl Stream {
             Some(decoder) => {
                 let Some(kept) = decode_into_scratch(
                     decoder,
+                    &mut self.cursor,
                     bytes,
                     pcm,
                     command.first_frame,
@@ -650,10 +656,12 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
     }
 }
 
-/// Decodes one Opus packet into `pcm`, returning the requested frame slice
-/// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
+/// Decodes one Opus packet into `pcm` (or copies it decoded, `cache`),
+/// returning the requested frame slice (`first_frame..`, at most
+/// `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
     decoder: &mut OpusDecoder,
+    cursor: &mut cache::Cursor,
     packet: &[u8],
     pcm: &'a mut Vec<f32>,
     first_frame: u32,
@@ -664,7 +672,7 @@ fn decode_into_scratch<'a>(
     if pcm.len() < needed {
         pcm.resize(needed, 0.0);
     }
-    let decoded = decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]).ok()?;
+    let decoded = cursor.decode(decoder, packet, &mut pcm[..needed])?;
     let first = (first_frame as usize).min(decoded);
     let count = (decoded - first).min(max_frames);
     Some(&pcm[first * channels..(first + count) * channels])
@@ -674,6 +682,7 @@ fn decode_into_scratch<'a>(
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
     decoder: &mut OpusDecoder,
+    cursor: &mut cache::Cursor,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -692,7 +701,7 @@ fn process(
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let max_frames = (command.frame_count as usize).min(output_length as usize / (4 * channels));
-    let Some(kept) = decode_into_scratch(decoder, packet, pcm, command.first_frame, max_frames) else {
+    let Some(kept) = decode_into_scratch(decoder, cursor, packet, pcm, command.first_frame, max_frames) else {
         result.error = BAD_PACKET;
         return;
     };
@@ -1216,8 +1225,9 @@ mod tests {
         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
 
         let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut cursor = cache::Cursor::new(1);
         let mut scratch = Vec::new();
-        let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
+        let first_len = decode_into_scratch(&mut decoder, &mut cursor, &packet[..n], &mut scratch, 0, 960)
             .expect("first decode")
             .len();
         assert_eq!(first_len, 960);
@@ -1225,7 +1235,7 @@ mod tests {
         let ptr = scratch.as_ptr();
         assert!(cap >= MAX_FRAMES);
 
-        let second = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 10, 100)
+        let second = decode_into_scratch(&mut decoder, &mut cursor, &packet[..n], &mut scratch, 10, 100)
             .expect("second decode");
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
