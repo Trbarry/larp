@@ -119,6 +119,8 @@ fn fft_butterfly_block(
 
 /// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
 /// both forward and inverse) so butterfly stages auto-vectorize cleanly.
+/// Inlined so the AVX build of the convolution gets an AVX FFT.
+#[inline(always)]
 fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
     let plan = fft_plan();
     for i in 0..FFT_SIZE {
@@ -170,6 +172,48 @@ fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
     }
 }
 
+/// `LARP_OPT_DSP=0`: convolve every partition of every block with the
+/// baseline (SSE2) code. On (default): partitions whose input block was
+/// silent are skipped, a stream whose whole history is silent outputs silence
+/// without its two FFTs, and the work runs in an AVX build of the same code
+/// where the CPU has AVX. Every skipped term is an exact zero and AVX is used
+/// without FMA, so the samples are the same (up to the sign of a zero).
+fn fast_dsp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_OPT_DSP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        );
+        tracing::debug!(on, "audio DSP: silent partitions skipped, AVX (LARP_OPT_DSP)");
+        on
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx() -> bool {
+    static AVX: OnceLock<bool> = OnceLock::new();
+    *AVX.get_or_init(|| std::arch::is_x86_feature_detected!("avx"))
+}
+
+/// One partition's products added into the accumulator. Whole arrays, so
+/// no bounds check stands in the way of vectorising.
+#[inline(always)]
+fn mac_partition(
+    acc_re: &mut [f32; HALF_BINS],
+    acc_im: &mut [f32; HALF_BINS],
+    xr: &[f32; HALF_BINS],
+    xi: &[f32; HALF_BINS],
+    ir: &[f32; HALF_BINS],
+    ii: &[f32; HALF_BINS],
+) {
+    for b in 0..HALF_BINS {
+        let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir[b], ii[b]);
+        acc_re[b] += xr * ir_v - xi * ii_v;
+        acc_im[b] += xr * ii_v + xi * ir_v;
+    }
+}
+
 struct ConvolutionState {
     ir_re: Vec<f32>,
     ir_im: Vec<f32>,
@@ -177,6 +221,9 @@ struct ConvolutionState {
     ring_re: Vec<f32>,
     ring_im: Vec<f32>,
     ring_head: usize,
+    /// Per ring slot: the block stored there was silent, so its spectrum is
+    /// all zeros and the slot's data is not read (nor written).
+    ring_silent: Vec<bool>,
     fft_re: Box<[f32; FFT_SIZE]>,
     fft_im: Box<[f32; FFT_SIZE]>,
 }
@@ -217,12 +264,89 @@ impl ConvolutionState {
             ring_re: vec![0.0; num_partitions * HALF_BINS],
             ring_im: vec![0.0; num_partitions * HALF_BINS],
             ring_head: 0,
+            ring_silent: vec![true; num_partitions],
             fft_re: Box::new([0.0; FFT_SIZE]),
             fft_im: Box::new([0.0; FFT_SIZE]),
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        if !fast_dsp() {
+            self.process_baseline(input, output, gains);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx() {
+            // SAFETY: the CPU has AVX (checked above).
+            unsafe { self.process_avx(input, output, gains) };
+            return;
+        }
+        self.process_fast(input, output, gains);
+    }
+
+    /// [`Self::process_fast`] compiled for AVX (no FMA: same results).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    unsafe fn process_avx(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        self.process_fast(input, output, gains);
+    }
+
+    /// The baseline's arithmetic in the same order, without the partitions
+    /// whose input block was silent (their products are exact zeros), and
+    /// without the FFTs when every block in the ring was silent.
+    #[inline(always)]
+    fn process_fast(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        let partitions = self.num_partitions;
+        let head = self.ring_head;
+        let silent = input[..BLOCK_SIZE].iter().all(|&s| s == 0.0);
+        self.ring_silent[head] = silent;
+        self.ring_head = if head + 1 == partitions { 0 } else { head + 1 };
+        if self.ring_silent.iter().all(|&s| s) {
+            output[..BLOCK_SIZE].fill(0.0);
+            return;
+        }
+        let Self { ir_re, ir_im, ring_re, ring_im, ring_silent, fft_re, fft_im, .. } = self;
+        if !silent {
+            fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
+            fft_re[BLOCK_SIZE..].fill(0.0);
+            fft_im.fill(0.0);
+            fft(fft_re, fft_im, false);
+            let at = head * HALF_BINS;
+            ring_re[at..at + HALF_BINS].copy_from_slice(&fft_re[..HALF_BINS]);
+            ring_im[at..at + HALF_BINS].copy_from_slice(&fft_im[..HALF_BINS]);
+        }
+        let (ring_re, ring_im) = (ring_re.as_chunks::<HALF_BINS>().0, ring_im.as_chunks::<HALF_BINS>().0);
+        let (ir_re, ir_im) = (ir_re.as_chunks::<HALF_BINS>().0, ir_im.as_chunks::<HALF_BINS>().0);
+        {
+            let (acc_re, acc_im) = (fft_re.first_chunk_mut::<HALF_BINS>().unwrap(), fft_im.first_chunk_mut::<HALF_BINS>().unwrap());
+            acc_re.fill(0.0);
+            acc_im.fill(0.0);
+            // Partition k of the response meets the block k blocks back.
+            for k in 0..partitions {
+                let slot = if k <= head { head - k } else { head + partitions - k };
+                if ring_silent[slot] {
+                    continue;
+                }
+                mac_partition(acc_re, acc_im, &ring_re[slot], &ring_im[slot], &ir_re[k], &ir_im[k]);
+            }
+        }
+        fft_re[HALF_BINS] = 0.0;
+        fft_im[HALF_BINS] = 0.0;
+        for b in 1..HALF_BINS {
+            fft_re[FFT_SIZE - b] = fft_re[b];
+            fft_im[FFT_SIZE - b] = -fft_im[b];
+        }
+        fft(fft_re, fft_im, true);
+        let gain_start = gains[0];
+        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+        for (i, (dst, &re)) in output[..BLOCK_SIZE].iter_mut().zip(&fft_re[BLOCK_SIZE..FFT_SIZE]).enumerate() {
+            let gain = gain_start + gain_step * (i as f32);
+            *dst = re * IFFT_SCALE * gain;
+        }
+    }
+
+    /// Every partition, every block (`LARP_OPT_DSP=0`).
+    fn process_baseline(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
         self.fft_re[BLOCK_SIZE..].fill(0.0);
         self.fft_im.fill(0.0);
@@ -673,6 +797,74 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// The fast path (silent partitions skipped, AVX where there is AVX)
+    /// gives the baseline's samples bit for bit, through silence, sound
+    /// again and the ring wrapping.
+    #[test]
+    fn fast_convolution_matches_the_baseline_bit_for_bit() {
+        let partitions = 5usize;
+        let ir: Vec<f32> = (0..partitions * FFT_SIZE).map(|i| (((i * 31) % 211) as f32 - 105.0) * 0.001).collect();
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut baseline = ConvolutionState::from_desc(&desc).unwrap();
+        let mut fast = ConvolutionState::from_desc(&desc).unwrap();
+        let mut avx = ConvolutionState::from_desc(&desc).unwrap();
+        // Silence first (nothing in the ring), a sound, silence long enough
+        // to leave the ring, sound again with silent gaps.
+        let loud = [false, false, true, true, false, true, false, false, false, false, false, false, true, false, true, true];
+        for (step, &on) in loud.iter().enumerate() {
+            let input: Vec<f32> = (0..BLOCK_SIZE)
+                .map(|i| if on { (((step * BLOCK_SIZE + i) as f32) * 0.05).sin() * 0.4 } else { 0.0 })
+                .collect();
+            let (mut want, mut got, mut got_avx) = (vec![9.0f32; BLOCK_SIZE], vec![9.0f32; BLOCK_SIZE], vec![9.0f32; BLOCK_SIZE]);
+            baseline.process_baseline(&input, &mut want, [0.5, 1.0]);
+            fast.process_fast(&input, &mut got, [0.5, 1.0]);
+            #[cfg(target_arch = "x86_64")]
+            if has_avx() {
+                // SAFETY: checked.
+                unsafe { avx.process_avx(&input, &mut got_avx, [0.5, 1.0]) };
+            } else {
+                avx.process_fast(&input, &mut got_avx, [0.5, 1.0]);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            avx.process_fast(&input, &mut got_avx, [0.5, 1.0]);
+            for i in 0..BLOCK_SIZE {
+                // `+ 0.0` folds a negative zero into a positive one.
+                assert_eq!((got[i] + 0.0).to_bits(), (want[i] + 0.0).to_bits(), "step {step} sample {i}");
+                assert_eq!((got_avx[i] + 0.0).to_bits(), (want[i] + 0.0).to_bits(), "avx step {step} sample {i}");
+            }
+            if step == 10 || step == 11 {
+                // Five silent blocks in a row from step 6: the ring is silent.
+                assert!(fast.ring_silent.iter().all(|&s| s));
+            }
+        }
+    }
+
+    /// `cargo test --release -p larp-hle --lib -- dsp_throughput --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dsp_throughput() {
+        let partitions = 48usize;
+        let ir: Vec<f32> = (0..partitions * FFT_SIZE).map(|i| ((i % 97) as f32 - 48.0) * 0.001).collect();
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let input: Vec<f32> = (0..BLOCK_SIZE).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        let rounds = 2000;
+        for name in ["baseline", "fast", "avx"] {
+            let mut conv = ConvolutionState::from_desc(&desc).unwrap();
+            let at = std::time::Instant::now();
+            for _ in 0..rounds {
+                match name {
+                    "baseline" => conv.process_baseline(&input, &mut output, [1.0, 1.0]),
+                    "fast" => conv.process_fast(&input, &mut output, [1.0, 1.0]),
+                    // SAFETY: only where the CPU has AVX.
+                    _ if has_avx() => unsafe { conv.process_avx(&input, &mut output, [1.0, 1.0]) },
+                    _ => {}
+                }
+            }
+            println!("{name}: {:.1} us per block ({partitions} partitions)", at.elapsed().as_secs_f64() * 1e6 / rounds as f64);
+        }
     }
 
     #[test]
