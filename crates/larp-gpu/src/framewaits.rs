@@ -311,6 +311,50 @@ fn park_for() -> Option<Duration> {
     })
 }
 
+/// The title's `Sleep` calls of at least this many milliseconds are noted
+/// while under way ([`sleeping_long`]), in every build: a hitch of a frame
+/// says them (`crate::stall`, `LARP_HITCH_MS`). They are rare (a thread
+/// that sleeps a second at a time), so the lock costs nothing.
+const LONG_SLEEP_MS: u32 = 50;
+
+/// The title's long `Sleep` calls under way: a number of their own, the
+/// thread, the place, the milliseconds asked, since when.
+static LONG_SLEEPS: Mutex<Vec<(u64, u32, usize, u32, Instant)>> = Mutex::new(Vec::new());
+
+/// A long `Sleep` of the title's under way, noted in [`LONG_SLEEPS`] until
+/// dropped.
+struct LongSleep(u64);
+
+impl LongSleep {
+    fn begin(at: usize, ms: u32) -> LongSleep {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Relaxed);
+        // SAFETY: a plain query.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        LONG_SLEEPS.lock().unwrap_or_else(|e| e.into_inner()).push((n, thread, at, ms, Instant::now()));
+        LongSleep(n)
+    }
+}
+
+impl Drop for LongSleep {
+    fn drop(&mut self) {
+        LONG_SLEEPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| s.0 != self.0);
+    }
+}
+
+/// The title's `Sleep` calls of [`LONG_SLEEP_MS`] or more under way, said:
+/// thread, place in the title's image, asked, slept so far.
+pub(crate) fn sleeping_long() -> Vec<String> {
+    LONG_SLEEPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(_, thread, at, ms, since)| {
+            format!("thread {thread} at +{at:#x} Sleep({ms}) for {} ms so far", since.elapsed().as_millis())
+        })
+        .collect()
+}
+
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call for the
 /// milliseconds asked for. A `Sleep(0)` poll that no yield answers parks
@@ -335,6 +379,10 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
     let park = ms == 0 && asked == 1;
     let sleep = |asked: u32| match park_for() {
         Some(d) if park => std::thread::sleep(d),
+        _ if asked >= LONG_SLEEP_MS => {
+            let _long = LongSleep::begin(at, asked);
+            sleep(asked)
+        }
         _ => sleep(asked),
     };
     let noted = |returned: Instant| {

@@ -244,6 +244,36 @@ fn after_s() -> u64 {
     *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
 }
 
+/// The milliseconds without a new frame after which a hitch is said, once
+/// for that frame, while it lasts (`LARP_HITCH_MS`, 300 by default; 0:
+/// never): what our threads wait for in it, the queues' held work, and the
+/// title's long `Sleep` calls under way. Play showed single frames of
+/// 447-522 ms every two minutes or so, in the menu too, that no line
+/// explained; this says, the next time, whether a thread of ours waited
+/// through one.
+fn hitch_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_hitch_ms(std::env::var("LARP_HITCH_MS").ok().as_deref());
+        tracing::info!(on = ms != 0, ms, "perf: hitches of a frame said as they happen (LARP_HITCH_MS)");
+        ms
+    })
+}
+
+/// The most hitches said in a run (a loading screen is a hitch too).
+const HITCHES_SAID: u32 = 400;
+
+/// `LARP_HITCH_MS`'s value, 300 when unset or not a number.
+fn parse_hitch_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(300)
+}
+
+/// Whether a frame not begun for `ms` is a hitch to say, `said` having
+/// been said so far.
+fn hitch_due(ms: u64, threshold: u64, said: u32) -> bool {
+    threshold != 0 && ms >= threshold && said < HITCHES_SAID
+}
+
 /// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
 /// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
 /// cmd keeps the space, and a padded `0` must still turn the watcher off.
@@ -264,6 +294,19 @@ mod tests {
         assert_eq!(parse_stall_s(Some("soon")), 20);
         assert_eq!(parse_stall_s(Some("-1")), 20);
     }
+
+    #[test]
+    fn hitches_are_said_past_the_threshold_unless_off_or_said_too_often() {
+        use super::{HITCHES_SAID, hitch_due, parse_hitch_ms};
+        assert_eq!(parse_hitch_ms(None), 300);
+        assert_eq!(parse_hitch_ms(Some(" 0 ")), 0);
+        assert_eq!(parse_hitch_ms(Some("450")), 450);
+        assert_eq!(parse_hitch_ms(Some("soon")), 300);
+        assert!(!hitch_due(299, 300, 0));
+        assert!(hitch_due(300, 300, 0));
+        assert!(!hitch_due(10_000, 0, 0));
+        assert!(!hitch_due(500, 300, HITCHES_SAID));
+    }
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -280,14 +323,35 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // A hitch (`LARP_HITCH_MS`) said while it lasts: its frame.
+            let mut hitched: Option<u64> = None;
+            let mut hitches = 0u32;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
+                    if hitched.take().is_some() {
+                        tracing::warn!(
+                            "hitch: ended, frame {frame} took about {} ms (LARP_HITCH_MS)",
+                            since.elapsed().as_millis()
+                        );
+                    }
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
+                }
+                let ms = since.elapsed().as_millis() as u64;
+                if hitched.is_none() && hitch_due(ms, hitch_ms(), hitches) {
+                    hitched = Some(frame);
+                    hitches += 1;
+                    let sleeps = crate::framewaits::sleeping_long();
+                    say(&format!(
+                        "a hitch: no frame begun for {ms} ms (frame {frame}; LARP_HITCH_MS={}, said at most {HITCHES_SAID} \
+                         times); the title's Sleep calls of 50 ms or more under way: {}",
+                        hitch_ms(),
+                        if sleeps.is_empty() { "none".to_string() } else { sleeps.join(", ") }
+                    ));
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {

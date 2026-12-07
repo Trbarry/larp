@@ -570,6 +570,15 @@ pub(crate) enum CopyClass {
 /// How many [`CopyClass`]es there are.
 const COPY_CLASSES: usize = 4;
 
+/// A copy-queue list's counts (as [`COPY_COUNTS`]' first places: copies,
+/// bytes per class) for the bus's line (`crate::bus`).
+fn bus_copies(local: &[u64; 2 * COPY_CLASSES]) {
+    use crate::bus::Src;
+    for (class, src) in [Src::CopyHeap, Src::CopyObject, Src::CopyTaken, Src::CopyPieces].into_iter().enumerate() {
+        crate::bus::up(src, local[2 * class + 1]);
+    }
+}
+
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
 /// card's memory.
@@ -8563,6 +8572,7 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies as u64, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(total_bytes, Ordering::Relaxed);
+        crate::bus::up(crate::bus::Src::HeapScatter, total_bytes);
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if total_ms >= 5.0 {
             let runs_ms = t1.duration_since(t0).as_secs_f64() * 1000.0;
@@ -8647,6 +8657,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                bus_copies(&local);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8678,6 +8689,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            bus_copies(&local);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8732,6 +8744,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::bus::copy_wait();
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -8866,6 +8879,7 @@ impl Host {
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
+                            crate::bus::up(crate::bus::Src::TextureEvents, crate::bus::footprint_bytes(&footprint));
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8991,6 +9005,7 @@ impl Host {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
                             for &(subresource, footprint) in copies {
+                                crate::bus::up(crate::bus::Src::MipUploads, crate::bus::footprint_bytes(&footprint));
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -9134,6 +9149,7 @@ impl Host {
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
+                        crate::bus::up(crate::bus::Src::ObjectTextures, crate::bus::footprint_bytes(&footprint));
                         let to = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&u.host.texture),
                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -9216,8 +9232,10 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+                let (us, ours) = (since.elapsed().as_micros() as u64, worked().saturating_sub(worked_then));
+                CARD_CLOCK_US[0].fetch_add(us, Ordering::Relaxed);
+                CARD_CLOCK_US[1].fetch_add(ours, Ordering::Relaxed);
+                crate::bus::idle(now_us(), us, ours);
             }
             clock_both(&mut state);
         }
@@ -9518,6 +9536,7 @@ impl Host {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                            crate::bus::up(crate::bus::Src::CardCopies, (b - a) as u64);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
@@ -10051,6 +10070,7 @@ impl Host {
             use crate::shadow::CARD_STATS;
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
+            crate::bus::up(crate::bus::Src::DownFetched, total);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
@@ -10220,6 +10240,7 @@ impl Host {
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
         INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        crate::bus::up(crate::bus::Src::DownInflight, bytes);
         // The next merge is of a later plan, or a fetch the old way sent now.
         if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
@@ -10297,6 +10318,7 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         let mut last = 0;
+        let mut told = false;
         let mut landed = Vec::new();
         for item in items {
             match item {
@@ -10313,9 +10335,18 @@ impl Host {
                     }
                     landed.push((flight.lists, flight.order));
                 }
-                Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Write(at, what, bytes, _) => {
+                    what.write(at as *mut u8, bytes);
+                    told = true;
+                }
+                Late::Signal(fence, value) => {
+                    crate::fence::set(fence as crate::object::This, value);
+                    told = true;
+                }
             }
+        }
+        if told {
+            crate::bus::told();
         }
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
@@ -10469,6 +10500,7 @@ impl Host {
                 use crate::shadow::CARD_STATS;
                 CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
+                crate::bus::up(crate::bus::Src::DownFetched, total);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -15377,6 +15409,7 @@ impl Meter {
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
+            crate::bus::line(line_frames);
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
