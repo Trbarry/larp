@@ -141,8 +141,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, on_alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread,
-    on_report, set_borderless,
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
