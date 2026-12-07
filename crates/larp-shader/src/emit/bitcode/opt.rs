@@ -104,10 +104,16 @@ pub const COALESCE: u32 = 2048;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Not a pass over the module: `v_rcp_f32` lowers to `fdiv arcp` (the host's
+/// approximate reciprocal, as the console's own is: within 1 ULP) instead of
+/// a correctly rounded division (`lower.rs`).
+pub const RCP: u32 = 4096;
 /// The default passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FINITE_MUL | COALESCE;
+/// Lowering choices (not passes over the module) made by default.
+pub const LOWERING: u32 = FIRST | RCP;
 /// Every default pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | LOWERING;
 /// Opt-in module passes enabled separately via `LARP_SHADER_OPT_LICM`.
 pub const OPT_IN: u32 = LICM | BARRIERS | HOIST;
 /// Every module pass, including opt-in passes.

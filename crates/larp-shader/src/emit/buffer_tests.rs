@@ -1602,6 +1602,65 @@ mod gpu {
         }
     }
 
+    /// `v_rcp_f32` as `fdiv arcp` (`opt::RCP`) on the host GPU and WARP: within 1 ULP of the
+    /// correctly rounded reciprocal (the console's own is), and the same as the division it
+    /// replaces where the result is not a normal number of the reciprocal's range: zeros and
+    /// infinities give infinities and zeros of their sign, a NaN a NaN; a denormal argument or
+    /// result is the division's, or a zero or infinity of its sign where the host flushes.
+    #[test]
+    fn rcp_is_within_one_ulp_and_exact_at_the_edges_on_gpu() {
+        use super::super::{bitcode::opt, with_shader_opt};
+        let body = [vop1(0x02a, 0, vgpr(1))];
+        let base = with_shader_opt(opt::ALL & !opt::RCP, || build_valu_cs(&body));
+        let fast = with_shader_opt(opt::ALL, || build_valu_cs(&body));
+        assert_ne!(base.dxil, fast.dxil, "RCP changes the translation");
+        let mut xs: Vec<u32> = Vec::new();
+        let mut x = 1u32;
+        while x < 0x7F80_0000 {
+            xs.extend([x, x | 0x8000_0000]);
+            x += 0x0001_3579;
+        }
+        for e in 0..=255u32 {
+            for m in [0, 1, 0x40_0000, 0x7F_FFFF, 0x55_5555] {
+                let b = e << 23 | m;
+                xs.extend([b, b | 0x8000_0000]);
+            }
+        }
+        let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let mut want = Vec::new();
+        run_cases(&base, &cases, |backend, _, got| want.push((backend.to_string(), got)));
+        let (mut i, mut differ, mut inexact) = (0, 0, 0);
+        run_cases(&fast, &cases, |backend, [x, ..], got| {
+            let (ref b, div) = want[i];
+            i += 1;
+            assert_eq!(backend, b);
+            let (fx, fg, fd) = (f32::from_bits(x), f32::from_bits(got), f32::from_bits(div));
+            if got != div {
+                differ += 1;
+            }
+            if fx.is_nan() {
+                assert!(fg.is_nan(), "{backend}: rcp({x:#010x}) = {got:#010x}, want a NaN");
+                return;
+            }
+            let sign = x & 0x8000_0000;
+            assert_eq!(got & 0x8000_0000, sign, "{backend}: rcp({x:#010x}) = {got:#010x}: sign");
+            let exact = 1.0 / f64::from(fx);
+            let normal = |v: f64| v.abs() >= f64::from(f32::MIN_POSITIVE) && v.abs() <= f64::from(f32::MAX);
+            if fx.is_normal() && normal(exact) && fd.is_normal() {
+                let r = exact as f32;
+                if div != r.to_bits() && backend == "hardware" { inexact += 1; }
+                let ulps = (i64::from(got & 0x7FFF_FFFF) - i64::from(r.to_bits() & 0x7FFF_FFFF)).abs();
+                assert!(ulps <= 1, "{backend}: rcp({x:#010x}) = {got:#010x}, nearest {:#010x}", r.to_bits());
+            } else {
+                // An edge: the division's, or a flushed zero/infinity of its sign.
+                let flushed = (fg == 0.0 && (fd.abs() < f32::MIN_POSITIVE || fx.is_infinite()))
+                    || (fg.is_infinite() && (fx.abs() < f32::MIN_POSITIVE || fd.is_infinite()));
+                assert!(got == div || flushed, "{backend}: rcp({x:#010x}) = {got:#010x}, division {div:#010x}");
+            }
+        });
+        eprintln!("rcp: {differ} of {} results differ from the division, {inexact} divisions not correctly rounded", cases.len() * 2);
+    }
+
     /// `v_cvt_f16_f32` (nearest even, MODE's default) on the host GPU and
     /// WARP against IEEE round-to-nearest-even on the bits: every f16 value,
     /// the halfway points to its neighbours and one f32 ulp either side

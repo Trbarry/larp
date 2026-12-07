@@ -10746,10 +10746,13 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The hardware reciprocal is approximate (1 ULP). With `opt::RCP` the host may
+                // take its own approximate reciprocal too (`fdiv arcp`: one instruction where a
+                // correctly rounded division is a sequence of them); else this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let div = if super::shader_opt() & super::bitcode::opt::RCP != 0 { Bin::FDivArcp } else { Bin::SDiv };
+                let r = self.s.m.bin(c, div, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
