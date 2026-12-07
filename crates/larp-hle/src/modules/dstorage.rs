@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -526,6 +526,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        WORKERS.store(started, Ordering::Relaxed);
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -764,10 +765,11 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns how many reads it moved:
+    /// the most workers it gives work to ([`wake_workers`]).
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -779,17 +781,21 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let mut reads = 0;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.reads.push_back((seq, request, now, into));
+                    reads += 1;
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -798,6 +804,7 @@ impl Lanes {
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        reads
     }
 }
 
@@ -1043,8 +1050,8 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let reads = lanes.submit(id);
+            wake_workers(scheduler, reads);
             continue;
         }
         lanes = scheduler
@@ -1070,8 +1077,51 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let reads = lanes.submit(id);
+    wake_workers(scheduler, reads);
+}
+
+/// How many workers a submission of `reads` reads wakes, given `workers`
+/// started: `None` for all of them.
+///
+/// A worker that wakes and finds no read to start goes back to sleep, a
+/// wait and a wake in the kernel for nothing. In play (about 1,900 reads a
+/// second) the workers spent about 5 % of a core in their waits
+/// (`ZwWaitForAlertByThreadId` under `work`) while every submission woke
+/// all of them. A worker that finishes a read looks for the next before it
+/// sleeps, so waking one worker per read leaves none idle while a read
+/// waits. A submission of
+/// status entries alone wakes one, as a guard (it makes no read
+/// startable). `LARP_OPT_DSTORAGE_WAKE=0`: every worker, every time, as
+/// before.
+fn workers_to_wake(reads: usize, workers: usize, counted: bool) -> Option<usize> {
+    let n = reads.max(1);
+    (counted && workers != 0 && n < workers).then_some(n)
+}
+
+/// Wakes workers for a submission of `reads` reads ([`workers_to_wake`]).
+/// The caller holds the scheduler's lock, as every waiter checks for work
+/// under it, so no wake is lost.
+fn wake_workers(scheduler: &Scheduler, reads: usize) {
+    match workers_to_wake(reads, WORKERS.load(Ordering::Relaxed), wake_counted()) {
+        Some(n) => (0..n).for_each(|_| scheduler.work.notify_one()),
+        None => scheduler.work.notify_all(),
+    }
+}
+
+/// The workers started ([`scheduler`]); 0 before.
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// `LARP_OPT_DSTORAGE_WAKE`: wake as many workers as reads submitted (on,
+/// the default), or every worker at each submission (`0` / `off`).
+fn wake_counted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_OPT_DSTORAGE_WAKE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        tracing::info!(on, "perf: dstorage submissions wake one worker per read (LARP_OPT_DSTORAGE_WAKE)");
+        on
+    })
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1721,7 +1771,99 @@ mod queue_tests {
             .unwrap()
             .unsubmitted
             .push(Command::Read(test_req(source_size, 0), None));
-        lanes.submit(id);
+        assert_eq!(lanes.submit(id), 1);
+    }
+
+    #[test]
+    fn a_submission_wakes_one_worker_per_read_unless_that_is_all_of_them() {
+        // One per read, below the workers started.
+        assert_eq!(workers_to_wake(1, 8, true), Some(1));
+        assert_eq!(workers_to_wake(7, 8, true), Some(7));
+        // Status entries alone: one, as a guard.
+        assert_eq!(workers_to_wake(0, 8, true), Some(1));
+        // As many reads as workers or more, or none started yet: all.
+        assert_eq!(workers_to_wake(8, 8, true), None);
+        assert_eq!(workers_to_wake(4095, 8, true), None);
+        assert_eq!(workers_to_wake(1, 0, true), None);
+        assert_eq!(workers_to_wake(1, 1, true), None);
+        // The switch off: all, every time.
+        assert_eq!(workers_to_wake(1, 8, false), None);
+        assert_eq!(workers_to_wake(0, 8, false), None);
+    }
+
+    #[test]
+    fn a_submission_counts_the_reads_it_moves_and_not_its_status_entries() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 64));
+        assert_eq!(lanes.submit(1), 0);
+        assert_eq!(lanes.submit(9), 0, "no such queue");
+        for _ in 0..3 {
+            lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(test_req(16, 0), None));
+        }
+        assert_eq!(lanes.submit(1), 3);
+        assert_eq!(lanes.submit(1), 0, "nothing left unsubmitted");
+        assert_eq!(lanes.lanes[&1].reads.len(), 3);
+    }
+
+    /// Workers waiting on the scheduler's condition as `work` does, woken
+    /// one per read: every read is taken and no worker is left waiting
+    /// while one waits.
+    #[test]
+    fn workers_woken_one_per_read_take_every_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        struct Pool {
+            reads: Mutex<(usize, bool)>,
+            work: Condvar,
+        }
+        let pool = Arc::new(Pool { reads: Mutex::new((0, false)), work: Condvar::new() });
+        let taken = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                let (pool, taken) = (pool.clone(), taken.clone());
+                std::thread::spawn(move || {
+                    let mut g = pool.reads.lock().unwrap();
+                    loop {
+                        if g.0 > 0 {
+                            g.0 -= 1;
+                            drop(g);
+                            taken.fetch_add(1, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            g = pool.reads.lock().unwrap();
+                            continue;
+                        }
+                        if g.1 {
+                            return;
+                        }
+                        g = pool.work.wait(g).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let mut submitted = 0;
+        for batch in [1usize, 2, 1, 3, 1, 1, 5, 1, 2, 9, 1, 1, 4] {
+            for _ in 0..50 {
+                let mut g = pool.reads.lock().unwrap();
+                g.0 += batch;
+                submitted += batch;
+                match workers_to_wake(batch, 6, true) {
+                    Some(n) => (0..n).for_each(|_| pool.work.notify_one()),
+                    None => pool.work.notify_all(),
+                }
+                drop(g);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while taken.load(Ordering::Relaxed) < submitted {
+            assert!(std::time::Instant::now() < deadline, "reads left waiting: {} of {submitted} taken", taken.load(Ordering::Relaxed));
+            std::thread::yield_now();
+        }
+        pool.reads.lock().unwrap().1 = true;
+        pool.work.notify_all();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(taken.load(Ordering::Relaxed), submitted);
     }
 
     #[test]
