@@ -3452,6 +3452,30 @@ unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
+/// The bytes of the compare's results area ([`CardWork::differs`], and as
+/// many for the tickets of the fetch inside flights): `LARP_CARD_RESULTS_MB`
+/// megabytes (1 to 64), 8 if unset or not a number there. A dword a piece
+/// of 64 KiB; the area starts again only once no plan is out
+/// ([`Host::card_done`]), and half taken it settles every flight
+/// ([`Host::card_results_low`]), which leaves the card idle.
+fn card_results_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = card_results_mb(std::env::var("LARP_CARD_RESULTS_MB").ok().as_deref());
+        tracing::info!(mb, "card copies: the compare's results area (LARP_CARD_RESULTS_MB)");
+        mb << 20
+    })
+}
+
+/// [`card_results_bytes`]'s megabytes for the switch's value.
+fn card_results_mb(value: Option<&str>) -> u64 {
+    const DEFAULT_MB: u64 = 8;
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| (1..=64).contains(mb))
+        .unwrap_or(DEFAULT_MB)
+}
+
 pub(crate) fn root_param_constants(
     shader_register: u32,
     num_32bit_values: u32,
@@ -8380,10 +8404,15 @@ impl Host {
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.own_pair().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(Pool::ReadBack, RESULTS).ok_or_else(windows::core::Error::empty)?;
+        // The results' area (`card_results_bytes`): 8 MB by default, two
+        // million pieces. One megabyte (262,144 pieces, 16 GB of declared
+        // ranges in one submission) can be half taken within a few frames
+        // while the card stays busy: the area starts again only when no plan
+        // is out, so each time it is, every flight in the air is settled
+        // (`card_results_low`) and the graphics queue runs dry until the
+        // next submission is prepared and sent.
+        let results = card_results_bytes();
+        let (differs, data) = self.shared_buffer(Pool::ReadBack, results).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         let root = card_compare_root_signature(&self.device)?;
         // SAFETY: the blob's own bytes.
@@ -8403,11 +8432,11 @@ impl Host {
                 fetch: list()?,
                 root,
                 pso,
-                differs: (differs, data as usize, RESULTS),
+                differs: (differs, data as usize, results),
                 fetched: None,
                 taken: 0,
                 out: 0,
-                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+                inflight: if inflight_fetch() { self.make_card_inflight(results) } else { None },
             })
         }
     }
@@ -10479,6 +10508,18 @@ impl Host {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
+            // Said at the 1st, 2nd, 4th, 8th... time: each leaves the card
+            // idle until this submission is sent (`LARP_CARD_RESULTS_MB`).
+            static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if seen.is_power_of_two() {
+                tracing::info!(
+                    times = seen,
+                    ms = format_args!("{:.2}", settling.elapsed().as_secs_f64() * 1000.0),
+                    frame = crate::frame::current(),
+                    "card copies: the compare's results area was half taken; every flight in the air was settled"
+                );
+            }
         }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
@@ -16335,6 +16376,17 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn clone_step_shadow_returns_none_for_out_of_bounds() {
         assert!(clone_step_shadow(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn card_results_mb_reads_the_switch_within_bounds() {
+        assert_eq!(super::card_results_mb(None), 8);
+        assert_eq!(super::card_results_mb(Some("1")), 1);
+        assert_eq!(super::card_results_mb(Some(" 16 ")), 16);
+        assert_eq!(super::card_results_mb(Some("64")), 64);
+        for v in ["0", "65", "", "x", "-1"] {
+            assert_eq!(super::card_results_mb(Some(v)), 8, "{v:?}");
+        }
     }
 
     #[test]
