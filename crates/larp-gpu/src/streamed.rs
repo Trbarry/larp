@@ -132,11 +132,18 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    // (Copied without the empty ones only where there are any.)
+    let kept: Vec<(usize, usize)>;
+    let chunks = if chunks.iter().all(|&(title, size)| title != 0 && size != 0) {
+        chunks
+    } else {
+        kept = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+        &kept[..]
+    };
     // In window A, where the title's memory is.
-    let given = crate::mips::placed_pages(&chunks);
-    crate::mips::placed_arena_textures(&chunks);
-    for &(title, size) in &chunks {
+    let given = crate::mips::placed_pages(chunks);
+    crate::mips::placed_arena_textures(chunks);
+    for &(title, size) in chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");

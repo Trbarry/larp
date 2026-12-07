@@ -519,17 +519,17 @@ fn pager_windows() -> larp_hle::streamed::Windows {
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
-    // SAFETY: by the contract, the header and the chunks it counts.
-    unsafe {
-        let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
-    }
+unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (usize, usize)> {
+    // SAFETY: by the contract, the header (the chunks are read as the
+    // iterator goes, within the call the map is alive for).
+    let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
+    (virtuals..virtuals + physicals).map(move |i| {
+        // SAFETY: by the contract, a chunk the header counts.
+        unsafe {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+        }
+    })
 }
 
 /// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`, with the
@@ -540,9 +540,15 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// host's. It has no result (what it leaves in the register is the window's
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
+    // On the stack (the count is a byte): no allocation per placement.
+    let mut chunks = [(0usize, 0usize); 256];
+    let mut n = 0;
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    for chunk in unsafe { physical_chunks(map) } {
+        chunks[n] = chunk;
+        n += 1;
+    }
+    larp_hle::streamed::placed(pager_windows(), &chunks[..n]);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -573,7 +579,8 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
-    // SAFETY: the map the title passed, alive for this call.
+    // SAFETY: the map the title passed, alive for this call (its chunks
+    // are read as the loop goes, before the function releases it).
     let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
     let windows = pager_windows();
     for (address, size) in chunks {
