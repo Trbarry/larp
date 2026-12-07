@@ -548,16 +548,33 @@ struct ThreadEntry {
     flags: u32,
 }
 
-/// Starts a thread on the E-cores that, every 3 s, moves this process's
-/// driver background threads to the E-cores ([`driver_threads_moved`]).
-/// The driver makes them lazily, so one pass at start-up would miss them.
-fn start_driver_threads(mask: usize) {
-    if !driver_threads_moved() {
-        tracing::info!("thread placement: LARP_DRIVER_THREADS=free; the driver's background threads are left as they are");
-        return;
-    }
-    let spawned = std::thread::Builder::new().name("larp-driver-threads".into()).spawn(move || {
-        background_thread();
+/// kernel32's functions that find this process's threads by name.
+struct ThreadFinder {
+    snap: extern "system" fn(u32, u32) -> *mut c_void,
+    first: extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32,
+    next: extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32,
+    open: extern "system" fn(u32, i32, u32) -> *mut c_void,
+    describe: extern "system" fn(*mut c_void, *mut *mut u16) -> i32,
+    free: extern "system" fn(*mut c_void) -> *mut c_void,
+    close: extern "system" fn(*mut c_void) -> i32,
+    priority: extern "system" fn(*mut c_void, i32) -> i32,
+}
+
+/// What one pass of [`ThreadFinder::pass`] saw, for the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PassCount {
+    /// This process's threads in the snapshot.
+    threads: u32,
+    /// Of them, threads not opened (refused).
+    refused: u32,
+    /// Of them, threads with a name.
+    named: u32,
+    /// Driver threads moved in this pass.
+    moved: u32,
+}
+
+impl ThreadFinder {
+    fn load() -> Option<Self> {
         let f = |name: &str| crate::host::function("kernel32.dll", name);
         let (Some(snap), Some(first), Some(next), Some(open), Some(describe), Some(free), Some(close), Some(priority)) = (
             f("CreateToolhelp32Snapshot"),
@@ -569,91 +586,144 @@ fn start_driver_threads(mask: usize) {
             f("CloseHandle"),
             f("SetThreadPriority"),
         ) else {
+            return None;
+        };
+        // SAFETY: kernel32's exports, with these signatures.
+        unsafe {
+            Some(Self {
+                snap: std::mem::transmute::<usize, extern "system" fn(u32, u32) -> *mut c_void>(snap),
+                first: std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32>(first),
+                next: std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32>(next),
+                open: std::mem::transmute::<usize, extern "system" fn(u32, i32, u32) -> *mut c_void>(open),
+                describe: std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut *mut u16) -> i32>(describe),
+                free: std::mem::transmute::<usize, extern "system" fn(*mut c_void) -> *mut c_void>(free),
+                close: std::mem::transmute::<usize, extern "system" fn(*mut c_void) -> i32>(close),
+                priority: std::mem::transmute::<usize, extern "system" fn(*mut c_void, i32) -> i32>(priority),
+            })
+        }
+    }
+
+    /// The name `thread` was given, or empty.
+    fn name(&self, thread: *mut c_void) -> String {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // An HRESULT: negative is a failure.
+        if (self.describe)(thread, &mut text) < 0 || text.is_null() {
+            return String::new();
+        }
+        // SAFETY: a NUL-terminated string the host allocated, freed below.
+        let name = unsafe {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+        };
+        (self.free)(text.cast());
+        name
+    }
+
+    /// One look at this process's threads: those named `prefix…` and not in
+    /// `seen` are bound to `mask` (EcoQoS, below normal) and put in `seen`;
+    /// `seen` forgets threads that ended. Threads named otherwise are looked
+    /// at again next time: a thread may be renamed after it starts.
+    fn pass(&self, prefix: &str, mask: usize, seen: &mut std::collections::HashSet<u32>) -> PassCount {
+        // THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION (SetThreadAffinityMask
+        // needs both) | THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION.
+        const ACCESS: u32 = 0x0020 | 0x0040 | 0x0400 | 0x0800;
+        const BELOW_NORMAL: i32 = -1;
+        const TH32CS_SNAPTHREAD: u32 = 0x4;
+        const INVALID: *mut c_void = -1isize as *mut c_void;
+        let me = std::process::id();
+        let mut count = PassCount::default();
+        let snapshot = (self.snap)(TH32CS_SNAPTHREAD, 0);
+        if snapshot.is_null() || snapshot == INVALID {
+            return count;
+        }
+        let mut entry = ThreadEntry {
+            size: std::mem::size_of::<ThreadEntry>() as u32,
+            usage: 0,
+            thread: 0,
+            process: 0,
+            base_priority: 0,
+            delta_priority: 0,
+            flags: 0,
+        };
+        let mut live = std::collections::HashSet::new();
+        let mut ok = (self.first)(snapshot, &mut entry) != 0;
+        while ok {
+            if entry.process == me {
+                count.threads += 1;
+                live.insert(entry.thread);
+                if !seen.contains(&entry.thread) {
+                    let handle = (self.open)(ACCESS, 0, entry.thread);
+                    if handle.is_null() {
+                        count.refused += 1;
+                    } else {
+                        let name = self.name(handle);
+                        if !name.is_empty() {
+                            count.named += 1;
+                            if name.starts_with(prefix) {
+                                bind_mask(handle, mask, Side::Background);
+                                (self.priority)(handle, BELOW_NORMAL);
+                                count.moved += 1;
+                                seen.insert(entry.thread);
+                            }
+                        }
+                        (self.close)(handle);
+                    }
+                }
+            }
+            entry.size = std::mem::size_of::<ThreadEntry>() as u32;
+            ok = (self.next)(snapshot, &mut entry) != 0;
+        }
+        (self.close)(snapshot);
+        // Thread ids are reused: forget those that ended.
+        seen.retain(|t| live.contains(t));
+        count
+    }
+}
+
+/// Starts a thread on the E-cores that moves this process's driver background
+/// threads to the E-cores ([`driver_threads_moved`]): every 3 s for the first
+/// 2 minutes, then every 10 s. The driver makes them lazily, so one pass at
+/// start-up would miss them.
+fn start_driver_threads(mask: usize) {
+    if !driver_threads_moved() {
+        tracing::info!("thread placement: LARP_DRIVER_THREADS=free; the driver's background threads are left as they are");
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-driver-threads".into()).spawn(move || {
+        background_thread();
+        let Some(finder) = ThreadFinder::load() else {
             tracing::info!("thread placement: the host lacks what finds threads by name; driver threads left as they are");
             return;
         };
-        // SAFETY: kernel32's exports, with these signatures.
-        let (snap, first, next, open, describe, free, close, priority) = unsafe {
-            (
-                std::mem::transmute::<usize, extern "system" fn(u32, u32) -> *mut c_void>(snap),
-                std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32>(first),
-                std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut ThreadEntry) -> i32>(next),
-                std::mem::transmute::<usize, extern "system" fn(u32, i32, u32) -> *mut c_void>(open),
-                std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut *mut u16) -> i32>(describe),
-                std::mem::transmute::<usize, extern "system" fn(*mut c_void) -> *mut c_void>(free),
-                std::mem::transmute::<usize, extern "system" fn(*mut c_void) -> i32>(close),
-                std::mem::transmute::<usize, extern "system" fn(*mut c_void, i32) -> i32>(priority),
-            )
-        };
-        const TH32CS_SNAPTHREAD: u32 = 0x4;
-        const INVALID: *mut c_void = -1isize as *mut c_void;
-        // THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION.
-        const ACCESS: u32 = 0x0020 | 0x0040 | 0x0800;
-        const BELOW_NORMAL: i32 = -1;
-        let me = std::process::id();
-        // Threads already looked at (moved, or named something else).
-        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let started = std::time::Instant::now();
+        let mut seen = std::collections::HashSet::new();
         let mut moved_total = 0u64;
+        let mut said_none = false;
         loop {
-            let snapshot = snap(TH32CS_SNAPTHREAD, 0);
-            if !snapshot.is_null() && snapshot != INVALID {
-                let mut entry = ThreadEntry {
-                    size: std::mem::size_of::<ThreadEntry>() as u32,
-                    usage: 0,
-                    thread: 0,
-                    process: 0,
-                    base_priority: 0,
-                    delta_priority: 0,
-                    flags: 0,
-                };
-                let mut live = std::collections::HashSet::new();
-                let mut ok = first(snapshot, &mut entry) != 0;
-                while ok {
-                    if entry.process == me {
-                        live.insert(entry.thread);
-                        if !seen.contains(&entry.thread) {
-                            let handle = open(ACCESS, 0, entry.thread);
-                            if !handle.is_null() {
-                                let mut text: *mut u16 = std::ptr::null_mut();
-                                // An HRESULT: S_OK is 0.
-                                let named = describe(handle, &mut text) == 0 && !text.is_null();
-                                let mut name = String::new();
-                                if named {
-                                    // SAFETY: a NUL-terminated string the host allocated, freed below.
-                                    unsafe {
-                                        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-                                        name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-                                    }
-                                    free(text.cast());
-                                }
-                                if name.starts_with(DRIVER_THREAD_PREFIX) {
-                                    bind_mask(handle, mask, Side::Background);
-                                    priority(handle, BELOW_NORMAL);
-                                    seen.insert(entry.thread);
-                                    moved_total += 1;
-                                    if moved_total == 1 || moved_total.is_power_of_two() {
-                                        tracing::info!(
-                                            moved = moved_total,
-                                            background = listed(mask as u64),
-                                            "thread placement: the driver's background threads ({DRIVER_THREAD_PREFIX} N) \
-                                             moved to the E-cores, EcoQoS, below normal (LARP_DRIVER_THREADS=free leaves them)"
-                                        );
-                                    }
-                                } else if !name.is_empty() {
-                                    // Named otherwise: the runtime names its threads as it makes them.
-                                    seen.insert(entry.thread);
-                                }
-                                close(handle);
-                            }
-                        }
-                    }
-                    ok = next(snapshot, &mut entry) != 0;
+            let count = finder.pass(DRIVER_THREAD_PREFIX, mask, &mut seen);
+            for _ in 0..count.moved {
+                moved_total += 1;
+                if moved_total == 1 || moved_total.is_power_of_two() {
+                    tracing::info!(
+                        moved = moved_total,
+                        background = listed(mask as u64),
+                        "thread placement: the driver's background threads ({DRIVER_THREAD_PREFIX} N) \
+                         moved to the E-cores, EcoQoS, below normal (LARP_DRIVER_THREADS=free leaves them)"
+                    );
                 }
-                close(snapshot);
-                // Thread ids are reused: forget those that ended.
-                seen.retain(|t| live.contains(t));
             }
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            let elapsed = started.elapsed();
+            if moved_total == 0 && !said_none && elapsed >= std::time::Duration::from_secs(60) {
+                said_none = true;
+                tracing::warn!(
+                    threads = count.threads,
+                    refused = count.refused,
+                    named = count.named,
+                    "thread placement: no driver background thread ({DRIVER_THREAD_PREFIX} N) found in a minute"
+                );
+            }
+            let wait = if elapsed < std::time::Duration::from_secs(120) { 3 } else { 10 };
+            std::thread::sleep(std::time::Duration::from_secs(wait));
         }
     });
     if let Err(e) = spawned {
@@ -882,6 +952,60 @@ mod tests {
         }
     }
 
+    /// perso 2026-12-07: a thread named like the driver's background threads
+    /// is found and bound by one pass, also when it was named otherwise first.
+    #[test]
+    fn driver_threads_are_found_by_name_and_bound() {
+        use std::sync::mpsc;
+        type Describe = extern "system" fn(*mut std::ffi::c_void, *const u16) -> i32;
+        type Current = extern "system" fn() -> *mut std::ffi::c_void;
+        type Affinity = extern "system" fn(*mut std::ffi::c_void, usize) -> usize;
+        let f = |name: &str| crate::host::function("kernel32.dll", name).expect(name);
+        // SAFETY: kernel32's exports, with these signatures.
+        let (describe, current, affinity) = unsafe {
+            (
+                std::mem::transmute::<usize, Describe>(f("SetThreadDescription")),
+                std::mem::transmute::<usize, Current>(f("GetCurrentThread")),
+                std::mem::transmute::<usize, Affinity>(f("SetThreadAffinityMask")),
+            )
+        };
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let finder = super::ThreadFinder::load().expect("kernel32");
+        let prefix = "larp test D3D Background Thread";
+        // Rename: 0 = name otherwise, 1 = name as a driver thread, 2 = report the mask and end.
+        let (to_thread, orders) = mpsc::channel::<u8>();
+        let (to_test, answers) = mpsc::channel::<usize>();
+        let worker = std::thread::spawn(move || {
+            for order in orders {
+                match order {
+                    0 => describe(current(), wide("larp test, not yet").as_ptr()),
+                    1 => describe(current(), wide("larp test D3D Background Thread 99").as_ptr()),
+                    _ => {
+                        // Gives back the mask the thread was bound to.
+                        let was = affinity(current(), 1);
+                        to_test.send(was).unwrap();
+                        return;
+                    }
+                };
+                to_test.send(0).unwrap();
+            }
+        });
+        let mut seen = std::collections::HashSet::new();
+        to_thread.send(0).unwrap();
+        answers.recv().unwrap();
+        let first = finder.pass(prefix, 1, &mut seen);
+        assert_eq!(first.moved, 0, "named otherwise: {first:?}");
+        assert!(first.threads >= 2 && first.named >= 1 && first.refused == 0, "{first:?}");
+        to_thread.send(1).unwrap();
+        answers.recv().unwrap();
+        let second = finder.pass(prefix, 1, &mut seen);
+        assert_eq!(second.moved, 1, "renamed as a driver thread: {second:?}");
+        let third = finder.pass(prefix, 1, &mut seen);
+        assert_eq!(third.moved, 0, "moved once: {third:?}");
+        to_thread.send(2).unwrap();
+        assert_eq!(answers.recv().unwrap(), 1, "bound to the mask");
+        worker.join().unwrap();
+    }
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
         let first = 0xffff;
