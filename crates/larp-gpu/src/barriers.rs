@@ -1045,6 +1045,35 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
+/// [`title_groups`] in two: the call's groups read now, on the title's
+/// thread ...
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn title_groups_read(count: u32, groups: *const u8) -> Read {
+    let mut read = Read::default();
+    self::read(count, groups, &mut read);
+    read.widen();
+    read.host_access();
+    read
+}
+
+/// ... and recorded on the list later, in the list's order.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn title_groups_record(list: &HostList, read: Read) -> bool {
+    for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+        list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+    }
+    for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+        list.twin_out(&read.copies[*at], twin, *sub);
+    }
+    if !(read.kept.is_empty() && read.textures.is_empty()) {
+        record(&list.list7, &read.kept, &read.textures);
+    }
+    for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        list.twin_in(&read.copies[*at], twin, *sub);
+    }
+    read.orders_indirect
+}
+
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();

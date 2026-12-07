@@ -282,10 +282,79 @@ pub(crate) fn opt_coalesce_sends() -> bool {
     )
 }
 
+/// Opt-in (`LARP_DEFER_RECORD`; port of upstream PR #2766): the title's
+/// commands go through a queue on their list (`crate::list::with_state`)
+/// before they reach the host list. `1`/`on`: the queue runs at once, on
+/// the title's thread; `2`/`lazy`: it runs only when something reads the
+/// host list (a barrier, a copy, the close), still on the title's thread;
+/// `3`/`worker`: it runs on a pool of workers (`LARP_DEFER_WORKERS`, 4 by
+/// default). Off (unset or any other value): every command is recorded on
+/// the title's thread as it is called, exactly as before.
+fn defer_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = defer_mode_of(std::env::var("LARP_DEFER_RECORD").ok().as_deref());
+        tracing::info!(
+            on = mode != 0,
+            mode,
+            "perf: title commands through a queue on their list (LARP_DEFER_RECORD, off unless set; 1 at once, 2 lazy, 3 workers)"
+        );
+        mode
+    })
+}
+
+/// `LARP_DEFER_RECORD`'s value as a mode: 0 off (unset or anything else),
+/// 1 at once, 2 lazy, 3 workers; trimmed and case-blind like the other flags.
+fn defer_mode_of(value: Option<&str>) -> u8 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on") => 1,
+        Some("2" | "lazy") => 2,
+        Some("3" | "worker") => 3,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub(crate) fn defer_record() -> bool {
+    defer_mode() != 0
+}
+
+#[inline]
+pub(crate) fn defer_lazy() -> bool {
+    defer_mode() == 2
+}
+
+/// `worker`: the queues run on workers of their own (`crate::list`); the
+/// title waits only where it reads a list (a barrier, a copy, the
+/// submission).
+#[inline]
+pub(crate) fn defer_worker() -> bool {
+    defer_mode() == 3
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{defer_mode_of, flag_on};
     use std::ffi::OsStr;
+
+    #[test]
+    fn defer_record_modes_and_off_by_default() {
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some("on"), 1),
+            (Some("2"), 2),
+            (Some(" Lazy "), 2),
+            (Some("3"), 3),
+            (Some("WORKER\r\n"), 3),
+        ] {
+            assert_eq!(defer_mode_of(v), mode, "{v:?}");
+        }
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
