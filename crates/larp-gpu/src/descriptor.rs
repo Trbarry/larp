@@ -2169,4 +2169,77 @@ mod tests {
         assert_eq!(views.list.iter().filter(|(x, _)| *x == v).count(), 1);
         assert_eq!(views.index.get(&v), Some(&words[0][0]));
     }
+
+    /// Readers (`words_for`, then `view_at` of the words it gave) race
+    /// `forget` of the same resources, which ends their entries and lets
+    /// them be reused for other views. No path takes the write lock while
+    /// holding a read guard, so all threads finish; and the generation
+    /// check means a read-back is the view asked for or none (ended), never
+    /// another view that took the entry over.
+    #[test]
+    fn views_readers_racing_forget_finish_and_never_read_another_view() {
+        use super::{View, forget, view_at, words_for};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+        const BASE: usize = 0x2267_0000_0000;
+        const RESOURCES: usize = 64;
+        const READERS: usize = 6;
+        const WRITERS: usize = 2;
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(READERS + WRITERS));
+        let (reads, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut threads = Vec::new();
+        for t in 0..READERS {
+            let (stop, start, reads, ended) =
+                (stop.clone(), start.clone(), reads.clone(), ended.clone());
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                let mut n = 0usize;
+                while !stop.load(Relaxed) {
+                    let view = View::Shader(BASE + (n * 7 + t) % RESOURCES, None);
+                    let [i, generation] = words_for(view.clone());
+                    match view_at(i, generation) {
+                        Some(found) => {
+                            assert_eq!(found, view, "entry {i} read back as another view")
+                        }
+                        None => _ = ended.fetch_add(1, Relaxed),
+                    }
+                    reads.fetch_add(1, Relaxed);
+                    n += 1;
+                }
+            }));
+        }
+        for t in 0..WRITERS {
+            let (stop, start) = (stop.clone(), start.clone());
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                let mut n = 0usize;
+                while !stop.load(Relaxed) {
+                    forget(BASE + (n * 5 + t) % RESOURCES);
+                    n += 1;
+                }
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !threads.iter().all(|h| h.is_finished()) {
+            assert!(Instant::now() < deadline, "a thread is stuck on VIEWS");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for h in threads {
+            h.join().unwrap();
+        }
+        assert!(reads.load(Relaxed) > 0, "the readers ran");
+        for r in 0..RESOURCES {
+            forget(BASE + r);
+        }
+        // (`ended` counts read-backs a forget beat: how often the race was hit.)
+        eprintln!(
+            "reads {}, of them ended by a forget first {}",
+            reads.load(Relaxed),
+            ended.load(Relaxed)
+        );
+    }
 }
