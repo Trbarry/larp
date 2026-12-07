@@ -455,6 +455,9 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len.max(1)) else {
         return false;
     };
+    if !crate::perf_flags::opt_shown_cache() {
+        return views_read().contains_span(at, end);
+    }
     SHOWN.try_contains(at, end).unwrap_or_else(|| views_read().contains_span(at, end))
 }
 

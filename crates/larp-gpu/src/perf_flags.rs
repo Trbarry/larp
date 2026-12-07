@@ -69,6 +69,22 @@ pub(crate) fn opt_feed_unlocked() -> bool {
     )
 }
 
+/// `crate::titleviews::shown` answers from the lock-free copy of the views'
+/// spans before taking the views' lock (off: the lock every time).
+#[inline]
+pub(crate) fn opt_shown_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_SHOWN_CACHE", "title views shown: lock-free span cache")
+}
+
+/// `crate::descriptor::stage` `changed` skips a frame's set whose range
+/// filter says no range of it meets the change (off: every set looked in).
+#[inline]
+pub(crate) fn opt_stage_filter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_STAGE_FILTER", "staged descriptor sets: range filter skips")
+}
+
 /// A title barrier call's textures are told to the list under one take of
 /// its locks, and its global barriers recorded each once
 /// (`crate::barriers` `title_groups`).

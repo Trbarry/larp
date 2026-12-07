@@ -789,7 +789,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         }
     }
     for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
-        if !set.filter.may_meet(start, end) {
+        if crate::perf_flags::opt_stage_filter() && !set.filter.may_meet(start, end) {
             count(N::SkippedFramed);
             continue;
         }
