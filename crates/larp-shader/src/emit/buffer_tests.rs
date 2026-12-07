@@ -1530,6 +1530,9 @@ mod gpu {
             [0x0000_0001, 0x7F80_0000, 0, 0], // (f32 subnormal, +Inf)
             [0x3F00_0000, 0x3E80_0000, 1, 0], // (0.5, 0.25, branch=1)
             [0x0000_0000, 0x7F80_0000, 1, 0], // (+0.0, +Inf, branch=1)
+            [0x0000_0000, 0x8000_0000, 0, 0], // (+0.0, -0.0)
+            [0x3F80_0000, 0x3F80_0000, 0, 0], // (1.0, 1.0)
+            [0x8000_0000, 0xFF80_0000, 0, 0], // (-0.0, -Inf)
         ];
 
         let mut s1 = Vec::new();
@@ -1552,11 +1555,22 @@ mod gpu {
         s4.extend(vop3(0x103, 4, true, vgpr(1), 128, 0));
         s4.push(vop2(0x07, 0, vgpr(4), 1));
 
+        // A legacy product whose -0 only a guarded legacy product, or a
+        // fused multiply-add of addend 1, sees.
+        let mut s5 = Vec::new();
+        s5.extend(vop3(0x103, 3, true, vgpr(1), 128, 0));
+        s5.push(vop2(0x07, 4, 245, 3));
+        let mut s6 = s5.clone();
+        s5.push(vop2(0x07, 0, vgpr(4), 2));
+        s6.extend(vop3(0x14b, 0, false, vgpr(4), vgpr(2), 242));
+
         for (name, body, expect_smaller) in [
             ("both_saturate", s1, true),
             ("one_sided_mad", s2, false),
             ("unknown_unknown", s3, false),
             ("phi_merge", s4, false),
+            ("legacy_into_legacy", s5, true),
+            ("legacy_into_fma_factor", s6, true),
         ] {
             let base_sh = with_shader_opt(opt::ALL & !opt::FINITE_MUL, || build_valu_cs(&body));
             let opt_sh = with_shader_opt(opt::ALL, || build_valu_cs(&body));
