@@ -23,7 +23,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -568,6 +568,7 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    worker_qos();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -602,6 +603,52 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+    }
+}
+
+/// `LARP_DSTORAGE_ECOQOS=1`: the workers keep the EcoQoS the placement of
+/// background threads gives them (`placement::background_thread`).
+fn eco_qos() -> bool {
+    std::env::var("LARP_DSTORAGE_ECOQOS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+/// Takes the calling worker out of EcoQoS (Windows 11's power throttling of
+/// a thread: lower clocks and efficiency-first scheduling), unless
+/// [`eco_qos`]. They stay on the efficiency cores, below normal priority.
+///
+/// The title waits for these requests: its streaming thread polls the
+/// status entry after each batch (`Sleep(1)` between polls, [`is_complete`])
+/// and places the resources only then, so a request's decode time is how
+/// long a texture stays at its low mip. The workers are idle most of the
+/// time (each about 4% of a core over a 65 s drive, asleep 87% of it; 8 of
+/// them: about 0.3 of a core in all), so running them at full clock when
+/// they do run costs little power on the whole and shortens every batch.
+fn worker_qos() {
+    if eco_qos() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: the pseudo-handle names this thread; the state is the
+        // structure the class takes, with its size. (Ignored where the class
+        // is unknown: Windows 10 before 1709, Wine.)
+        unsafe {
+            SetThreadInformation(
+                GetCurrentThread(),
+                ThreadPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
     }
 }
 
@@ -1097,7 +1144,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = Scratch::take(&SOURCE_SCRATCH, size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1172,15 +1219,120 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::take(&PACKED_SCRATCH, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(Source::Ours(packed));
     }
     Ok(source)
+}
+
+/// A compressed request's bytes as a stage takes them: the title's memory
+/// source, or a worker's buffer ([`Scratch`]).
+enum Source {
+    Title(&'static [u8]),
+    Ours(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Title(bytes) => bytes,
+            Source::Ours(scratch) => scratch,
+        }
+    }
+}
+
+thread_local! {
+    /// A worker's buffer for what it reads from a file (a compressed
+    /// source, or a plain read's bounce buffer).
+    static SOURCE_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    /// A worker's buffer between zlib and BCPack.
+    static PACKED_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// The largest buffer a worker keeps from one request to the next:
+/// `LARP_DSTORAGE_SCRATCH_MB` (default 8, at most 256; 0 keeps none, every
+/// request allocating and zeroing its own buffers as before). Each worker
+/// keeps at most two (its [`SOURCE_SCRATCH`] and [`PACKED_SCRATCH`]), each
+/// no larger than the biggest request it has served under this size.
+fn scratch_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_SCRATCH_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(8, |mb| mb.min(256))
+            << 20
+    })
+}
+
+/// `len` bytes of a worker's buffer, given back to its thread when
+/// dropped. Without it each request allocated its source (and its
+/// zlib-to-BCPack bytes) zeroed, and freed them: a fill of the whole size,
+/// and on a fresh block one page fault per page, before the read wrote it
+/// all again. The kept buffer is grown zeroed (rarely: to the next power of
+/// two, under the cap) and never zeroed again; every byte a request reads
+/// from it the request wrote first (a read fills its whole length or fails,
+/// an inflate's output is cut to what it wrote).
+struct Scratch {
+    buf: Vec<u8>,
+    len: usize,
+    /// Where it goes back; `None`: larger than [`scratch_cap`], freed.
+    slot: Option<&'static std::thread::LocalKey<Cell<Vec<u8>>>>,
+}
+
+impl Scratch {
+    fn take(slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>, len: usize) -> Scratch {
+        Self::take_capped(slot, len, scratch_cap())
+    }
+
+    fn take_capped(slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>, len: usize, cap: usize) -> Scratch {
+        if len > cap {
+            return Scratch { buf: vec![0; len], len, slot: None };
+        }
+        // (Empty if another `Scratch` of this slot is alive: then this one
+        // allocates, and the larger of the two is the one kept.)
+        let mut buf = slot.try_with(Cell::take).unwrap_or_default();
+        if buf.len() < len {
+            drop(std::mem::take(&mut buf));
+            buf = vec![0; len.next_power_of_two().min(cap).max(len)];
+        }
+        Scratch { buf, len, slot: Some(slot) }
+    }
+
+    /// Keeps the first `len` bytes.
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot else { return };
+        let buf = std::mem::take(&mut self.buf);
+        let _ = slot.try_with(|kept| {
+            let other = kept.take();
+            kept.set(if other.len() > buf.len() { other } else { buf });
+        });
+    }
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1271,17 +1423,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Title(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::take(&SOURCE_SCRATCH, size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Source::Ours(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1681,5 +1833,192 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    thread_local! {
+        static SLOT: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+
+    fn kept() -> (usize, *const u8) {
+        SLOT.with(|s| {
+            let v = s.take();
+            let r = (v.len(), v.as_ptr());
+            s.set(v);
+            r
+        })
+    }
+
+    #[test]
+    fn dstorage_scratch_is_reused_grown_and_outliers_freed() {
+        let cap = 1 << 20;
+        let first = Scratch::take_capped(&SLOT, 1000, cap);
+        assert_eq!(first.len(), 1000);
+        let at = first.as_ptr();
+        drop(first);
+        assert_eq!(kept(), (1024, at));
+
+        // Smaller: the same block, no new allocation.
+        let mut second = Scratch::take_capped(&SLOT, 600, cap);
+        assert_eq!((second.len(), second.as_ptr()), (600, at));
+        second.truncate(10);
+        assert_eq!(second.len(), 10);
+        drop(second);
+        assert_eq!(kept(), (1024, at));
+
+        // Over the cap: its own block, freed; the kept one stays.
+        let outlier = Scratch::take_capped(&SLOT, cap + 1, cap);
+        assert!(outlier.slot.is_none());
+        assert_eq!(kept(), (1024, at));
+        drop(outlier);
+        assert_eq!(kept(), (1024, at));
+
+        // Larger: grown to the next power of two, under the cap.
+        drop(Scratch::take_capped(&SLOT, 3000, cap));
+        assert_eq!(kept().0, 4096);
+        drop(Scratch::take_capped(&SLOT, cap - 5, cap));
+        assert_eq!(kept().0, cap);
+
+        // Two alive at once: the larger is kept.
+        let a = Scratch::take_capped(&SLOT, 100, cap);
+        let b = Scratch::take_capped(&SLOT, 50, cap);
+        drop(a);
+        drop(b);
+        assert_eq!(kept().0, cap);
+
+        // A cap of 0: nothing kept.
+        SLOT.with(Cell::take);
+        drop(Scratch::take_capped(&SLOT, 10, 0));
+        assert_eq!(kept().0, 0);
+    }
+
+    fn zlib(bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![0; zlib_rs::compress_bound(bytes.len())];
+        let (packed, rc) = zlib_rs::compress_slice(&mut out, bytes, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
+
+    fn sample(len: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_654_435_761) | 1;
+        (0..len)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                // Runs and noise, so the stream has matches and literals.
+                if i % 64 < 40 { (i / 64) as u8 } else { x as u8 }
+            })
+            .collect()
+    }
+
+    /// Zlib requests from a file one after another on one worker, larger
+    /// and smaller than the last: each decodes to its own bytes through the
+    /// kept buffers (bytes a bigger request left behind never leak in).
+    #[test]
+    fn dstorage_zlib_requests_from_a_file_decode_through_the_kept_buffers() {
+        let dir = std::env::temp_dir().join(format!("larp-dstorage-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.bin");
+        let plains: Vec<Vec<u8>> = [300_000, 70_000, 1_000, 520_000, 0]
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| sample(n, i as u32 + 1))
+            .collect();
+        let mut pack = vec![0xAAu8; 17];
+        let mut at = Vec::new();
+        for plain in &plains {
+            let packed = zlib(plain);
+            at.push((pack.len() as u64, packed.len() as u32));
+            pack.extend_from_slice(&packed);
+            pack.extend_from_slice(&[0x55; 9]);
+        }
+        std::fs::write(&path, &pack).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let object = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id: None });
+
+        for (plain, &(offset, source_size)) in plains.iter().zip(&at) {
+            let mut out = vec![0xEEu8; plain.len()];
+            let request = Request {
+                options: ZLIB,
+                destination: out.as_mut_ptr().cast(),
+                _page_offset: 0,
+                destination_size: out.len() as u32,
+                source: object.cast_const(),
+                offset,
+                source_size,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            let source = unpacked_source(&request, 0).expect("read");
+            assert!(matches!(source, Source::Ours(_)));
+            assert_eq!(source.len(), source_size as usize);
+            let n = unpack(&request, 0, None, &source, &mut out).expect("inflate");
+            assert_eq!(n, plain.len());
+            assert!(out == *plain, "request at {offset} decoded wrong");
+        }
+        // A truncated stream still fails, through the kept buffer.
+        let (offset, source_size) = at[0];
+        let mut out = vec![0u8; plains[0].len()];
+        let request = Request {
+            options: ZLIB,
+            destination: out.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: out.len() as u32,
+            source: object.cast_const(),
+            offset,
+            source_size: source_size / 2,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let source = unpacked_source(&request, 0).expect("read");
+        assert_eq!(unpack(&request, 0, None, &source, &mut out), Err(INVALID_DATA));
+        drop(source);
+
+        release(object.cast::<Instance<File>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a request's buffers cost beside its inflate, on this machine:
+    /// `cargo test --release -p larp-hle --lib -- dstorage_decode_costs
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, by hand"]
+    fn dstorage_decode_costs() {
+        let plain = sample(4 << 20, 7);
+        let packed = zlib(&plain);
+        let mut out = vec![0u8; plain.len()];
+        let rounds = 40;
+        let time = |f: &mut dyn FnMut()| {
+            f();
+            let t = std::time::Instant::now();
+            for _ in 0..rounds {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1e6 / f64::from(rounds)
+        };
+        let inflate_us = time(&mut || {
+            assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
+        });
+        let fresh_us = time(&mut || {
+            let v = vec![0u8; packed.len()];
+            std::hint::black_box(&v);
+        });
+        let kept_us = time(&mut || {
+            let s = Scratch::take(&SOURCE_SCRATCH, packed.len());
+            std::hint::black_box(&*s);
+        });
+        eprintln!(
+            "dstorage: {} KiB -> {} KiB: inflate {inflate_us:.0} us ({:.0} MB/s out); source buffer: fresh zeroed {fresh_us:.1} us, kept {kept_us:.2} us",
+            packed.len() >> 10,
+            plain.len() >> 10,
+            plain.len() as f64 / inflate_us,
+        );
     }
 }
