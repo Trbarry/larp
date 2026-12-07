@@ -1354,7 +1354,57 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// Inflates with libdeflate (whole buffers: the output size is known,
+/// adler32 checked), unless `LARP_DSTORAGE_INFLATE=zlib`. A stream it
+/// refuses is inflated again by zlib-rs, which decides: said once.
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if !libdeflate_on() {
+        return zlib_rs_into(source, out);
+    }
+    match libdeflate_into(source, out) {
+        Ok(n) => Ok(n),
+        Err(error) => {
+            let again = zlib_rs_into(source, out);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    %error,
+                    source = source.len(),
+                    out = out.len(),
+                    zlib_rs = if again.is_ok() { "decoded it" } else { "refused it too" },
+                    "dstorage: libdeflate refused a zlib stream; zlib-rs inflates the streams it refuses (said once)"
+                );
+            } else {
+                tracing::debug!(%error, ok = again.is_ok(), "dstorage: libdeflate refused a zlib stream");
+            }
+            again
+        }
+    }
+}
+
+/// `LARP_DSTORAGE_INFLATE`: `zlib` (or `zlib-rs`) inflates with zlib-rs
+/// alone, as before; anything else, or unset, with libdeflate first.
+fn libdeflate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let zlib = std::env::var("LARP_DSTORAGE_INFLATE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "zlib" | "zlib-rs" | "zlib_rs"));
+        tracing::debug!(inflater = if zlib { "zlib-rs" } else { "libdeflate" }, "dstorage: inflate");
+        !zlib
+    })
+}
+
+/// One zlib stream into `out` by libdeflate, with the calling worker's
+/// decompressor (allocated once per thread).
+fn libdeflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, libdeflater::DecompressionError> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    DECOMPRESSOR.with_borrow_mut(|d| d.zlib_decompress(source, out))
+}
+
+fn zlib_rs_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2020,5 +2070,165 @@ mod decode_tests {
             plain.len() >> 10,
             plain.len() as f64 / inflate_us,
         );
+    }
+
+    fn zlib_with(bytes: &[u8], config: zlib_rs::DeflateConfig) -> Vec<u8> {
+        let mut out = vec![0; zlib_rs::compress_bound(bytes.len()) + 64];
+        let (packed, rc) = zlib_rs::compress_slice(&mut out, bytes, config);
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok, "{config:?}");
+        packed.to_vec()
+    }
+
+    fn noise(len: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_246_822_519) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 7) as u8
+            })
+            .collect()
+    }
+
+    fn text(len: usize) -> Vec<u8> {
+        const WORDS: [&str; 8] = ["vice ", "city ", "texture ", "mip ", "stream ", "the ", "a ", "leonida\n"];
+        let mut x = 0x9e37_79b9_u32;
+        let mut out = Vec::with_capacity(len + 8);
+        while out.len() < len {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            out.extend_from_slice(WORDS[(x >> 29) as usize].as_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// The streams the comparison runs over: sizes from empty to several
+    /// blocks of several MiB, contents from runs to noise, and stored,
+    /// fixed-Huffman, dynamic, Huffman-only, RLE and small-window encodings.
+    fn streams() -> Vec<(String, Vec<u8>, Vec<u8>)> {
+        use zlib_rs::{DeflateConfig, Strategy};
+        let configs = [
+            ("stored", DeflateConfig::new(0)),
+            ("fast", DeflateConfig::new(1)),
+            ("default", DeflateConfig::new(6)),
+            ("best", DeflateConfig::new(9)),
+            ("fixed", DeflateConfig { strategy: Strategy::Fixed, ..DeflateConfig::new(6) }),
+            ("huffman-only", DeflateConfig { strategy: Strategy::HuffmanOnly, ..DeflateConfig::new(6) }),
+            ("rle", DeflateConfig { strategy: Strategy::Rle, ..DeflateConfig::new(6) }),
+            ("window-9", DeflateConfig { window_bits: 9, ..DeflateConfig::new(6) }),
+        ];
+        let mut all = Vec::new();
+        for len in [0, 1, 37, 4096, 65_535, 300_001, 3 << 20] {
+            let contents: [(&str, Vec<u8>); 4] = [
+                ("mixed", sample(len, len as u32)),
+                ("zeros", vec![0; len]),
+                ("noise", noise(len, len as u32 + 3)),
+                ("text", text(len)),
+            ];
+            for (kind, plain) in contents {
+                for (name, config) in configs {
+                    // The large sizes with the main encodings only, to stay quick.
+                    if len > 300_001 && !matches!(name, "stored" | "default" | "fixed") {
+                        continue;
+                    }
+                    let packed = zlib_with(&plain, config);
+                    all.push((format!("{kind} {len} B {name}"), plain.clone(), packed));
+                }
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn dstorage_libdeflate_and_zlib_rs_decode_the_same_bytes() {
+        for (what, plain, packed) in streams() {
+            let mut a = vec![0xA5u8; plain.len()];
+            let mut b = vec![0x5Au8; plain.len()];
+            assert_eq!(libdeflate_into(&packed, &mut a), Ok(plain.len()), "libdeflate: {what}");
+            assert_eq!(zlib_rs_into(&packed, &mut b), Ok(plain.len()), "zlib-rs: {what}");
+            assert!(a == plain && b == plain, "{what}: decoded bytes differ");
+            assert_eq!(inflate(&packed, &mut a), Ok(plain.len()), "inflate: {what}");
+            assert!(a == plain, "{what}");
+
+            // Room to spare, and bytes after the stream: both stop at its end.
+            let mut a = vec![0u8; plain.len() + 7];
+            let mut b = vec![0u8; plain.len() + 7];
+            let mut trailed = packed.clone();
+            trailed.extend_from_slice(&[0xEE; 11]);
+            assert_eq!(libdeflate_into(&trailed, &mut a), Ok(plain.len()), "libdeflate, spare: {what}");
+            assert_eq!(zlib_rs_into(&trailed, &mut b), Ok(plain.len()), "zlib-rs, spare: {what}");
+            assert!(a[..plain.len()] == plain[..] && b[..plain.len()] == plain[..], "{what}");
+        }
+    }
+
+    #[test]
+    fn dstorage_bad_zlib_streams_fail_cleanly_with_either_inflater() {
+        let plain = sample(200_000, 11);
+        let packed = zlib(&plain);
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("header only", packed[..2].to_vec()),
+            ("half", packed[..packed.len() / 2].to_vec()),
+            ("no checksum", packed[..packed.len() - 4].to_vec()),
+            ("one checksum byte short", packed[..packed.len() - 1].to_vec()),
+        ];
+        let flipped = |at: usize| {
+            let mut p = packed.clone();
+            p[at] ^= 0x10;
+            p
+        };
+        cases.push(("bad method", flipped(0)));
+        cases.push(("bad header check", flipped(1)));
+        cases.push(("corrupt middle", flipped(packed.len() / 2)));
+        cases.push(("corrupt checksum", flipped(packed.len() - 2)));
+        for (what, bad) in &cases {
+            let mut out = vec![0u8; plain.len()];
+            assert!(libdeflate_into(bad, &mut out).is_err(), "libdeflate took {what}");
+            assert!(zlib_rs_into(bad, &mut out).is_err(), "zlib-rs took {what}");
+            assert_eq!(inflate(bad, &mut out), Err(INVALID_DATA), "{what}");
+        }
+        // Too little room: an error, not a short success.
+        let mut short = vec![0u8; plain.len() - 1];
+        assert!(libdeflate_into(&packed, &mut short).is_err());
+        assert_eq!(inflate(&packed, &mut short), Err(INVALID_DATA));
+        let mut none: [u8; 0] = [];
+        assert_eq!(inflate(&packed, &mut none), Err(INVALID_DATA));
+    }
+
+    /// The two inflaters' time per MiB of output, on this machine:
+    /// `cargo test --release -p larp-hle --lib -- dstorage_inflaters_compared
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, by hand"]
+    fn dstorage_inflaters_compared() {
+        use zlib_rs::DeflateConfig;
+        let sets: [(&str, Vec<u8>, DeflateConfig); 5] = [
+            ("mixed 4 MiB, level 6", sample(4 << 20, 7), DeflateConfig::new(6)),
+            ("text 4 MiB, level 9", text(4 << 20), DeflateConfig::new(9)),
+            ("mixed 256 KiB, level 6", sample(256 << 10, 9), DeflateConfig::new(6)),
+            ("mixed 64 KiB, level 6", sample(64 << 10, 5), DeflateConfig::new(6)),
+            ("noise 1 MiB, level 6", noise(1 << 20, 1), DeflateConfig::new(6)),
+        ];
+        for (what, plain, config) in sets {
+            let packed = zlib_with(&plain, config);
+            let mut out = vec![0u8; plain.len()];
+            let rounds = (64 << 20) / plain.len().max(1);
+            let mut time = |f: &mut dyn FnMut(&mut [u8]) -> usize| {
+                f(&mut out);
+                let t = std::time::Instant::now();
+                for _ in 0..rounds {
+                    assert_eq!(f(&mut out), plain.len());
+                }
+                t.elapsed().as_secs_f64() * 1e6 / rounds as f64 / (plain.len() as f64 / f64::from(1 << 20))
+            };
+            let libdeflate = time(&mut |o| libdeflate_into(&packed, o).unwrap());
+            let zlib_rs = time(&mut |o| zlib_rs_into(&packed, o).unwrap());
+            eprintln!(
+                "dstorage inflate, {what} ({} KiB packed): libdeflate {libdeflate:.0} us/MiB, zlib-rs {zlib_rs:.0} us/MiB, x{:.2}",
+                packed.len() >> 10,
+                zlib_rs / libdeflate,
+            );
+        }
     }
 }
