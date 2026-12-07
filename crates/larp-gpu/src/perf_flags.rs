@@ -114,6 +114,21 @@ pub(crate) fn opt_feed_unlocked() -> bool {
     )
 }
 
+/// The direct feed (`crate::heapfeed`, `LARP_FEED_DIRECT`) keeps writes
+/// over the same bytes apart by their byte ranges, registered in flight
+/// under short locks, and copies with no lock held: writes to different
+/// bytes of the same 64 KB no longer wait for each other's copies (off: one
+/// lock per 64 KB stripe held across each copy).
+#[inline]
+pub(crate) fn opt_feed_ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FEED_RANGES",
+        "direct heap feed: writes kept apart by byte range, copied with no lock held",
+    )
+}
+
 /// perso 2026-12-07: the bind fast path's key (`draw::BindCache`) reuses
 /// its buffers from bind to bind instead of allocating two vectors (and
 /// each root's constants) per draw.

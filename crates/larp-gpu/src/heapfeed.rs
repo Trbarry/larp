@@ -29,8 +29,9 @@
 //! once, and each announcement writes the title's bytes straight into it on
 //! the caller's thread ([`written`]): no upload memory, nothing queued,
 //! nothing copied at the submission, and no lock of the feed's. Writes over
-//! the same bytes are kept apart by striped locks and fenced before those
-//! are let go; the card's own ranges are held from the cut through the
+//! the same bytes are kept apart, by their byte ranges in flight
+//! (`LARP_OPT_FEED_RANGES`, [`direct_write_apart`]) or by striped locks,
+//! and fenced before another may begin; the card's own ranges are held from the cut through the
 //! writes. The title's own rule, that it rewrites a range only once the
 //! work reading it is done, is what the copies relied on as well (their
 //! copy queue does not wait for earlier lists either). The scatter of
@@ -1915,20 +1916,27 @@ const STRIPE_BYTES: usize = 1 << STRIPE_SHIFT;
 /// The stripes heap offsets `[a, b)` meet (`a < b`), as a set of
 /// [`STRIPE_COUNT`] bits.
 fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
-    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
-    if last - first + 1 >= STRIPE_COUNT {
-        return [!0; STRIPE_COUNT / 64];
+    stripe_set(a, b, STRIPE_SHIFT)
+}
+
+/// The stripes of `1 << shift` bytes heap offsets `[a, b)` meet (`a < b`),
+/// counted modulo `64 * W`, as a set of that many bits.
+fn stripe_set<const W: usize>(a: usize, b: usize, shift: u32) -> [u64; W] {
+    let count = 64 * W;
+    let (first, last) = (a >> shift, (b - 1) >> shift);
+    if last - first + 1 >= count {
+        return [!0; W];
     }
-    let mut set = [0u64; STRIPE_COUNT / 64];
+    let mut set = [0u64; W];
     for g in first..=last {
-        let i = g % STRIPE_COUNT;
+        let i = g % count;
         set[i / 64] |= 1 << (i % 64);
     }
     set
 }
 
 /// The stripes of a set, in ascending order.
-fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
+fn stripe_order<const W: usize>(set: [u64; W]) -> impl Iterator<Item = usize> {
     set.into_iter().enumerate().flat_map(|(w, mut bits)| {
         std::iter::from_fn(move || {
             (bits != 0).then(|| {
@@ -1958,8 +1966,21 @@ fn store_fence() {
 
 /// Heap offsets `[a, b)` of the mapped card buffer at `base` written by
 /// `write` (given the address of `a` in the mapping), whole and forward,
-/// under the range's stripes, and fenced before they are let go.
+/// apart from any other write over the same bytes, and fenced before
+/// another may begin: kept apart by byte range ([`direct_write_apart`],
+/// `LARP_OPT_FEED_RANGES`, on by default) or under the range's stripes
+/// ([`direct_write_striped`]). The switch is read once, so every write of
+/// the run is kept apart the same way.
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    if crate::perf_flags::opt_feed_ranges() {
+        direct_write_apart(base, a, b, write);
+    } else {
+        direct_write_striped(base, a, b, write);
+    }
+}
+
+/// [`direct_write`] under the range's [`STRIPES`], held across the write.
+fn direct_write_striped(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     let set = stripes(a, b);
     let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
     for i in stripe_order(set) {
@@ -1968,6 +1989,132 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     write((base + a) as *mut u8);
     store_fence();
     drop(guards);
+}
+
+/// The writes in flight with ranges kept apart ([`direct_write_apart`]):
+/// one list per [`FLIGHT_BYTES`] of the heap, modulo their number, of the
+/// heap ranges being written that meet it. A list's lock is held only to
+/// look at it and change it, never across a write.
+static FLIGHTS: [FlightStripe; FLIGHT_COUNT] = [const { FlightStripe::new() }; FLIGHT_COUNT];
+const FLIGHT_COUNT: usize = 1024;
+const FLIGHT_SHIFT: u32 = 12;
+#[cfg(test)]
+const FLIGHT_BYTES: usize = 1 << FLIGHT_SHIFT;
+/// How many writes one list holds at once; one more waits for room.
+const FLIGHT_ROOM: usize = 6;
+
+/// The heap ranges `[a, b)` in flight that meet one stripe, and how many
+/// writes wait for one of them to land.
+struct Flight {
+    n: u32,
+    waiting: u32,
+    at: [(usize, usize); FLIGHT_ROOM],
+}
+
+impl Flight {
+    const fn new() -> Flight {
+        Flight { n: 0, waiting: 0, at: [(0, 0); FLIGHT_ROOM] }
+    }
+
+    fn in_flight(&self) -> &[(usize, usize)] {
+        &self.at[..self.n as usize]
+    }
+
+    /// Whether `[a, b)` may go in now: it meets no range in flight, and
+    /// there is room.
+    fn clear_for(&self, a: usize, b: usize) -> bool {
+        (self.n as usize) < FLIGHT_ROOM && !self.in_flight().iter().any(|&(c, d)| c < b && a < d)
+    }
+
+    fn push(&mut self, a: usize, b: usize) {
+        self.at[self.n as usize] = (a, b);
+        self.n += 1;
+    }
+
+    /// `[a, b)` landed. Ranges in one list never meet, so it is there once.
+    fn remove(&mut self, a: usize, b: usize) {
+        let n = self.n as usize;
+        if let Some(i) = self.at[..n].iter().position(|&r| r == (a, b)) {
+            self.at[i] = self.at[n - 1];
+            self.n -= 1;
+        }
+    }
+}
+
+/// A stripe's list, and where writes wait for it to change; a cache line
+/// or two of its own.
+#[repr(align(64))]
+struct FlightStripe {
+    flight: Mutex<Flight>,
+    landed: std::sync::Condvar,
+}
+
+impl FlightStripe {
+    const fn new() -> FlightStripe {
+        FlightStripe { flight: Mutex::new(Flight::new()), landed: std::sync::Condvar::new() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Flight> {
+        self.flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A write's place in the lists of the stripes it meets: `held` of them, the
+/// first in ascending order. Dropped (the write landed, or unwound), it
+/// leaves each and wakes the writes waiting there.
+struct Flying {
+    a: usize,
+    b: usize,
+    set: [u64; FLIGHT_COUNT / 64],
+    held: usize,
+}
+
+impl Drop for Flying {
+    fn drop(&mut self) {
+        for i in stripe_order(self.set).take(self.held) {
+            let stripe = &FLIGHTS[i];
+            let mut flight = stripe.lock();
+            flight.remove(self.a, self.b);
+            let wake = flight.waiting > 0;
+            drop(flight);
+            if wake {
+                stripe.landed.notify_all();
+            }
+        }
+    }
+}
+
+/// [`direct_write`] kept apart by byte range: `[a, b)` goes into the list
+/// of each stripe it meets ([`FLIGHTS`]), in ascending order, once it meets
+/// no range in flight there; then it is written and fenced with no lock
+/// held, and leaves the lists.
+///
+/// Two writes over the same bytes both go into the list of the stripe of
+/// their first shared byte, so one is in flight there only once the other
+/// has left it, after its bytes were written and fenced: the later one's
+/// bytes, taken later, are the ones left, as under [`STRIPES`]. Writes over
+/// different bytes, however close, are in flight together. A write waits
+/// only at the first stripe it is not yet in, for writes in flight there,
+/// and those are in every stripe before it already: what each waits for
+/// lies further on, so no wait comes back round to it.
+fn direct_write_apart(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    debug_assert!(a < b);
+    let mut flying = Flying { a, b, set: stripe_set(a, b, FLIGHT_SHIFT), held: 0 };
+    for i in stripe_order(flying.set) {
+        let stripe = &FLIGHTS[i];
+        let mut flight = stripe.lock();
+        while !flight.clear_for(a, b) {
+            flight.waiting += 1;
+            flight = stripe.landed.wait(flight).unwrap_or_else(|e| e.into_inner());
+            flight.waiting -= 1;
+        }
+        flight.push(a, b);
+        drop(flight);
+        flying.held += 1;
+    }
+    write((base + a) as *mut u8);
+    store_fence();
+    drop(flying);
 }
 
 /// The first fill with the direct feed: the heap's whole range `[start,
@@ -2213,34 +2360,56 @@ mod tests {
         assert_eq!(outside(0, 10, &[(10, 20)]), [(0, 10)]);
     }
 
-    /// Writers over overlapping ranges that cross stripes: each range ends
-    /// up whole from one writer, never a mix, and nothing deadlocks.
-    #[test]
-    fn direct_writes_over_the_same_bytes_never_interleave() {
-        let s = STRIPE_BYTES;
-        // Offsets past the first stripes, crossing three of them, and one
-        // range that wraps onto stripe 0 from the far end.
-        let ranges = [(s - 64, 2 * s + 64), (s / 2, s + s / 2), ((STRIPE_COUNT - 1) * s + 8, (STRIPE_COUNT + 1) * s)];
-        let len = (STRIPE_COUNT + 1) * s;
-        let memory: Vec<std::sync::atomic::AtomicU8> = (0..len).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+    /// A way of writing heap offsets `[a, b)` of the mapping at `base`.
+    type Writer = fn(usize, usize, usize, &mut dyn FnMut(*mut u8));
+
+    fn striped(base: usize, a: usize, b: usize, write: &mut dyn FnMut(*mut u8)) {
+        direct_write_striped(base, a, b, |dst| write(dst));
+    }
+
+    fn apart(base: usize, a: usize, b: usize, write: &mut dyn FnMut(*mut u8)) {
+        direct_write_apart(base, a, b, |dst| write(dst));
+    }
+
+    /// Six writers over overlapping ranges that cross stripes of `s` bytes,
+    /// `count` of them, one range wrapping onto stripe 0 from the far end:
+    /// no two writes over the same bytes are ever under way together, each
+    /// range ends up whole from one writer, never a mix, and nothing
+    /// deadlocks.
+    fn never_interleave(write: Writer, s: usize, count: usize) {
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+        let ranges = [(s - 64, 2 * s + 64), (s / 2, s + s / 2), ((count - 1) * s + 8, (count + 1) * s)];
+        let len = (count + 1) * s;
+        let memory: Vec<AtomicU8> = (0..len).map(|_| AtomicU8::new(0)).collect();
         let memory = Arc::new(memory);
         let base = memory.as_ptr() as usize;
+        // Writers under way over each range, and writes that found another
+        // under way over the same bytes.
+        let under_way: Arc<[AtomicUsize; 3]> = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+        let met = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = (1..=6u8)
             .map(|t| {
-                let memory = memory.clone();
+                let (memory, under_way, met) = (memory.clone(), under_way.clone(), met.clone());
                 std::thread::spawn(move || {
                     let _keep = &memory;
                     for round in 0..60 {
-                        let (a, b) = ranges[(t as usize + round) % ranges.len()];
-                        direct_write(base, a, b, |dst| {
+                        let r = (t as usize + round) % ranges.len();
+                        let (a, b) = ranges[r];
+                        write(base, a, b, &mut |dst| {
+                            under_way[r].fetch_add(1, Ordering::SeqCst);
+                            let meets = |q: usize| ranges[q].0 < b && a < ranges[q].1;
+                            if (0..ranges.len()).any(|q| meets(q) && under_way[q].load(Ordering::SeqCst) > usize::from(q == r)) {
+                                met.fetch_add(1, Ordering::Relaxed);
+                            }
                             for i in 0..b - a {
                                 // SAFETY: inside `memory`, of atomics.
-                                let cell = unsafe { &*(dst.add(i) as *const std::sync::atomic::AtomicU8) };
-                                cell.store(t, std::sync::atomic::Ordering::Relaxed);
+                                let cell = unsafe { &*(dst.add(i) as *const AtomicU8) };
+                                cell.store(t, Ordering::Relaxed);
                                 if i % 4096 == 0 {
                                     std::thread::yield_now();
                                 }
                             }
+                            under_way[r].fetch_sub(1, Ordering::SeqCst);
                         });
                     }
                 })
@@ -2249,10 +2418,11 @@ mod tests {
         for t in threads {
             t.join().expect("a writer");
         }
+        assert_eq!(met.load(Ordering::Relaxed), 0, "writes over the same bytes under way together");
         // Each range was last written whole by one writer; ranges that
         // overlap share the later writer's bytes where they meet, so check
         // the parts only one range covers, and the shared part is one value.
-        let at = |i: usize| memory[i].load(std::sync::atomic::Ordering::Relaxed);
+        let at = |i: usize| memory[i].load(Ordering::Relaxed);
         for &(a, b) in &ranges {
             let own: Vec<usize> =
                 (a..b).filter(|&i| !ranges.iter().any(|&(c, d)| (c, d) != (a, b) && (c..d).contains(&i))).collect();
@@ -2263,5 +2433,139 @@ mod tests {
         // Where two ranges meet, one writer's bytes, whole.
         let (c, d) = (ranges[0].0.max(ranges[1].0), ranges[0].1.min(ranges[1].1));
         assert!((c..d).all(|i| at(i) == at(c)));
+    }
+
+    #[test]
+    fn direct_writes_over_the_same_bytes_never_interleave() {
+        never_interleave(striped, STRIPE_BYTES, STRIPE_COUNT);
+    }
+
+    #[test]
+    fn direct_writes_apart_over_the_same_bytes_never_interleave() {
+        never_interleave(apart, FLIGHT_BYTES, FLIGHT_COUNT);
+    }
+
+    /// Heap offsets in flight stripe `i` (of [`FLIGHTS`]) far from the
+    /// other tests' offsets: the lists are shared by every test.
+    fn far(i: usize, byte: usize) -> usize {
+        (1usize << 40) + i * FLIGHT_BYTES + byte
+    }
+
+    #[test]
+    fn flight_stripes_cover_the_range_in_ascending_order() {
+        let s = FLIGHT_BYTES;
+        let listed = |a: usize, b: usize| -> Vec<usize> { stripe_order(stripe_set::<{ FLIGHT_COUNT / 64 }>(a, b, FLIGHT_SHIFT)).collect() };
+        assert_eq!(listed(0, 1), [0]);
+        assert_eq!(listed(s - 1, s + 1), [0, 1]);
+        assert_eq!(listed(65 * s, 67 * s), [65, 66]);
+        assert_eq!(listed((FLIGHT_COUNT - 1) * s, (FLIGHT_COUNT + 1) * s), [0, FLIGHT_COUNT - 1]);
+        assert_eq!(listed(far(500, 8), far(500, 100)), [500]);
+        assert_eq!(listed(3, 2 * FLIGHT_COUNT * s).len(), FLIGHT_COUNT);
+    }
+
+    #[test]
+    fn a_flight_list_keeps_meeting_ranges_out_and_has_room_for_so_many() {
+        let mut f = Flight::new();
+        assert!(f.clear_for(0, 10));
+        f.push(0, 10);
+        assert!(!f.clear_for(9, 20));
+        assert!(!f.clear_for(0, 1));
+        assert!(!f.clear_for(2, 3));
+        // Touching is not meeting.
+        assert!(f.clear_for(10, 20));
+        for k in 1..FLIGHT_ROOM {
+            f.push(10 * k, 10 * k + 10);
+        }
+        assert!(!f.clear_for(1000, 1010), "full");
+        f.remove(20, 30);
+        assert!(f.clear_for(1000, 1010));
+        assert!(f.clear_for(20, 30));
+        assert_eq!(f.in_flight().len(), FLIGHT_ROOM - 1);
+        // A range not in flight: nothing removed.
+        f.remove(25, 26);
+        assert_eq!(f.in_flight().len(), FLIGHT_ROOM - 1);
+    }
+
+    /// Two writes over different bytes of one flight stripe are under way
+    /// together: each, inside its write, sees the other inside its own.
+    #[test]
+    fn writes_apart_over_different_bytes_of_one_stripe_go_together() {
+        use std::sync::mpsc::channel;
+        let wait = std::time::Duration::from_secs(10);
+        let (to_b, from_a) = channel::<()>();
+        let (to_a, from_b) = channel::<()>();
+        let b = std::thread::spawn(move || {
+            let mut together = false;
+            direct_write_apart(0, far(600, 100), far(600, 200), |_| {
+                to_a.send(()).expect("the other write");
+                together = from_a.recv_timeout(wait).is_ok();
+            });
+            together
+        });
+        let mut together = false;
+        direct_write_apart(0, far(600, 0), far(600, 100), |_| {
+            to_b.send(()).expect("the other write");
+            together = from_b.recv_timeout(wait).is_ok();
+        });
+        assert!(together, "the first write did not see the second under way");
+        assert!(b.join().expect("the second write"), "the second write did not see the first under way");
+    }
+
+    /// A write over bytes in flight begins only once they have landed.
+    #[test]
+    fn a_write_apart_over_bytes_in_flight_waits_for_them() {
+        use std::sync::atomic::AtomicBool;
+        static INSIDE: AtomicBool = AtomicBool::new(false);
+        let (started, began) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            // Over two stripes; the second write meets it in the second.
+            direct_write_apart(0, far(700, 64), far(701, 64), |_| {
+                INSIDE.store(true, Ordering::SeqCst);
+                started.send(()).expect("the second write");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                INSIDE.store(false, Ordering::SeqCst);
+            });
+        });
+        began.recv().expect("the first write");
+        let mut overlapped = true;
+        direct_write_apart(0, far(701, 0), far(701, 128), |_| overlapped = INSIDE.load(Ordering::SeqCst));
+        first.join().expect("the first write");
+        assert!(!overlapped, "the second write began with the first still under way");
+    }
+
+    /// A write that unwinds leaves the lists: a later one over its bytes
+    /// goes ahead.
+    #[test]
+    fn a_write_apart_that_unwinds_leaves_its_stripes() {
+        let unwound = std::panic::catch_unwind(|| {
+            direct_write_apart(0, far(800, 0), far(802, 0), |_| panic!("a write that fails"));
+        });
+        assert!(unwound.is_err());
+        let (done, landed) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            direct_write_apart(0, far(801, 0), far(801, 64), |_| {});
+            let _ = done.send(());
+        });
+        assert!(landed.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the later write never went ahead");
+    }
+
+    /// More writes in one flight stripe at once than its list holds: all
+    /// land, those past its room once some have.
+    #[test]
+    fn more_writes_than_a_stripe_holds_all_land() {
+        let (done, landed) = std::sync::mpsc::channel::<()>();
+        let writers = 3 * FLIGHT_ROOM;
+        for k in 0..writers {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                direct_write_apart(0, far(900, 64 * k), far(900, 64 * k + 64), |_| {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                });
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..writers {
+            assert!(landed.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "a write never landed");
+        }
     }
 }
