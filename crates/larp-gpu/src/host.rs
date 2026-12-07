@@ -451,6 +451,9 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
         let mut cur_gen = *gen_ctr;
         let mut runs: Vec<Vec<usize>> = Vec::new();
+        // (The first run, which most copies are in, sized for all of them:
+        // not grown copy by copy.)
+        let first_run = || Vec::with_capacity(kept_count);
         for i in 0..n {
             let st = state[i];
             if st == 0 {
@@ -458,7 +461,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             }
             if st == 1 {
                 if runs.is_empty() {
-                    runs.push(Vec::new());
+                    runs.push(first_run());
                 }
                 runs.last_mut().unwrap().push(i);
                 continue;
@@ -470,7 +473,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     .get(&to)
                     .is_some_and(|g| g.gen_id == cur_gen && g.spans.meets(at, end_at));
             if conflict {
-                runs.push(Vec::new());
+                runs.push(if runs.is_empty() { first_run() } else { Vec::new() });
                 *gen_ctr = gen_ctr.wrapping_add(1);
                 if *gen_ctr == 0 {
                     run_map.clear();
@@ -2412,8 +2415,40 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately` (a power of two: [`held_place`]).
+const HELD_LATELY: usize = 32;
+
+/// The place in a list's `held_lately` of the copy at `copy`: its address
+/// spread over the places by a multiplicative hash. (Its bits above 6 alone
+/// fall on a few places for objects an allocator lays out at a stride that
+/// is a multiple of 512 bytes, as mimalloc does for one size class.)
+#[inline]
+fn held_place(copy: usize) -> usize {
+    const SHIFT: u32 = usize::BITS - HELD_LATELY.trailing_zeros();
+    (copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> SHIFT
+}
+const _: () = assert!(HELD_LATELY.is_power_of_two());
+
+#[cfg(test)]
+mod held_place_tests {
+    use super::{HELD_LATELY, held_place};
+
+    #[test]
+    fn copies_a_stride_of_512_apart_spread_over_the_places() {
+        for stride in [512usize, 1024, 4096] {
+            let base = 0x0000_01f4_5a10_0000usize;
+            let mut used = [false; HELD_LATELY];
+            for i in 0..HELD_LATELY {
+                let place = held_place(base + i * stride);
+                assert!(place < HELD_LATELY);
+                used[place] = true;
+            }
+            // The old place (bits above 6, modulo 8) put all of these on one.
+            let n = used.iter().filter(|&&u| u).count();
+            assert!(n >= HELD_LATELY / 2, "stride {stride}: {n} places of {HELD_LATELY}");
+        }
+    }
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -7293,7 +7328,10 @@ impl Host {
             let mut retired_bytes: usize = pieces
                 .iter()
                 .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            // (Sized as it will be: not grown one buffer at a time.)
+            let retiring = up.iter().filter(|send| send.own_buffer()).count()
+                + heap.as_ref().map_or(0, |(q, _)| q.iter().filter(|q| q.arena.is_none()).count());
+            let mut retired_up: Vec<ID3D12Resource> = Vec::with_capacity(retiring);
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
                 Vec::with_capacity(up.len());
             for send in up {
@@ -11367,6 +11405,25 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
 
+    /// [`HostList::stated`] of each of `entries` (host copy, subresources,
+    /// host layout, written), in order, with each of the two locks taken
+    /// once for all of them: a title barrier call names many textures.
+    pub(crate) fn stated_all<'a>(
+        &self,
+        entries: impl Iterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)> + Clone,
+    ) {
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for (copy, _, _, written) in entries.clone() {
+                named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            }
+        }
+        let mut held = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (copy, sub, layout, _) in entries {
+            held.push((copy.clone(), sub, layout));
+        }
+    }
+
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
@@ -12370,8 +12427,7 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[held_place(copy)];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
