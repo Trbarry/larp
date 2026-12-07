@@ -3,3 +3,11 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# libdeflate (`libdeflate-sys`, DirectStorage's inflate) falls back to
+# `volatile` for its dispatch pointers when the C compiler says it has no
+# C11 atomics. MSVC 17.14 no longer says so in its default C mode yet
+# refuses `<stdatomic.h>` there ("C atomics require C11 or later"), so the
+# build fails; this says it for MSVC C builds (no other C or C++ source
+# built here reads it: mimalloc, BLAKE3, generator, Tracy, larp-gpu).
+CFLAGS_x86_64_pc_windows_msvc = "/D__STDC_NO_ATOMICS__=1"
