@@ -1255,6 +1255,16 @@ pub(crate) struct Taken {
     /// Where it was found ([`Found`]); whether it was made now.
     pub(crate) found: Found,
     pub(crate) made: bool,
+    /// Whether it views a texture, as the key of the entry it was found by
+    /// says ([`TEXTURE`], set from [`super::host::is_texture_view`] of this
+    /// very view at its making, as [`quick`] answers it): none where no key
+    /// was read (then asked of the view, [`Taken::is_texture`]).
+    texture: Option<bool>,
+}
+
+/// The texture flag of entry key `key` ([`Entry::key`]).
+fn key_texture(key: u64) -> Option<bool> {
+    Some((key >> 32) as u32 & TEXTURE != 0)
 }
 
 /// What a taken slot shows: a kept view or a view of per-frame memory by
@@ -1275,11 +1285,22 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
 
 impl Taken {
     fn kept(kept: &Arc<Kept>, found: Found, made: bool) -> Self {
-        Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made }
+        Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made, texture: None }
     }
 
     fn framed(framed: *const Framed, found: Found, made: bool) -> Self {
-        Taken { shows: Shows::Framed(framed), found, made }
+        Taken { shows: Shows::Framed(framed), found, made, texture: None }
+    }
+
+    /// With what entry key `key`, which names this view, says of it.
+    fn keyed(self, key: u64) -> Self {
+        Taken { texture: key_texture(key), ..self }
+    }
+
+    /// Whether it views a texture (`super::host::is_texture_view`): by the
+    /// key it was found by where one was read, with no look at the view.
+    pub(crate) fn is_texture(&self) -> bool {
+        self.texture.unwrap_or_else(|| super::host::is_texture_view(self.view()))
     }
 
     /// The slot's index in the shader-visible view heap, which a list
@@ -1379,8 +1400,9 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     match r.generation >> KIND_SHIFT {
         0 => {
             let e = entry_made(r.i)?;
-            let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
-            Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+            let key = e.key.load(Acquire);
+            let kept = kept_answering(e, key, r.generation, None)?;
+            Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false, texture: key_texture(key) })
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
             Some(taken) => Some(taken),
@@ -1474,16 +1496,18 @@ fn take_kept(i: u32, generation: u32) -> Got {
             None => Got::Gone,
         };
     };
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
+    let key = e.key.load(Acquire);
+    if let Some(kept) = kept_answering(e, key, generation, None) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        let taken = Taken { shows: Shows::Kept(kept), found: Found::Table, made: false, texture: key_texture(key) };
+        return Got::Staged(taken);
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
-        return Got::Staged(Taken::kept(kept, Found::Table, false));
+        return Got::Staged(Taken::kept(kept, Found::Table, false).keyed(key));
     }
     let Some(view) = view_at(i, generation) else {
         count(N::Gone);
@@ -1513,7 +1537,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+            return Got::Staged(Taken::kept(&kept, Found::Table, true).keyed(new));
         }
         match kept.range {
             Some((start, end)) => ranged.insert(i, generation, start, end),
@@ -1530,7 +1554,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
         moved_now();
     }
-    Got::Staged(Taken::kept(&kept, Found::Table, true))
+    Got::Staged(Taken::kept(&kept, Found::Table, true).keyed(new))
 }
 
 /// The staged view of placed record `r`, which carries no slot of a view of
@@ -1547,16 +1571,18 @@ fn take_entry(r: &Record, make: bool) -> Got {
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     let now = now();
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
+    let key = e.key.load(Acquire);
+    if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        let taken = Taken { shows: Shows::Kept(kept), found: Found::Table, made: false, texture: key_texture(key) };
+        return Got::Staged(taken);
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
-        return Got::Staged(Taken::kept(kept, Found::Table, false));
+        return Got::Staged(Taken::kept(kept, Found::Table, false).keyed(key));
     }
     // The entry ended since the record was written ([`left`]): the record
     // names its view by its words.
@@ -1593,7 +1619,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+            return Got::Staged(Taken::kept(&kept, Found::Table, true).keyed(new));
         }
         match kept.range {
             Some((start, end)) => ranged.insert(i, generation, start, end),
@@ -1610,7 +1636,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
         moved_now();
     }
-    Got::Staged(Taken::kept(&kept, Found::Table, true))
+    Got::Staged(Taken::kept(&kept, Found::Table, true).keyed(new))
 }
 
 /// Whether `view` is one the list makes itself ([`Got::Other`]).
@@ -2552,4 +2578,25 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{TEXTURE, key_texture};
+
+    /// The flag a key is made with (`take_kept`, `take_entry`: the
+    /// generation with [`TEXTURE`] above, the slot below) is the one
+    /// [`key_texture`] reads back, whatever the generation and slot.
+    #[test]
+    fn key_texture_reads_the_flag_a_key_is_made_with() {
+        for generation in [1u32, 2, 0x00AB_CDEF, TEXTURE - 1] {
+            for index in [0u32, 1, 0x7FFF_FFFF, u32::MAX] {
+                for texture in [false, true] {
+                    let flags = if texture { TEXTURE } else { 0 };
+                    let key = u64::from(generation | flags) << 32 | u64::from(index);
+                    assert_eq!(key_texture(key), Some(texture));
+                }
+            }
+        }
+    }
 }

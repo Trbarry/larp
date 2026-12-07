@@ -78,6 +78,20 @@ pub(crate) fn opt_bind_reuse() -> bool {
     env_bool(&ON, "LARP_OPT_BIND_REUSE", "bind cache key buffers reused")
 }
 
+/// A table list's build reads each entry's record once for its two looks
+/// (`crate::draw`'s `bytes_word` and `list_entry`), and takes whether a
+/// staged view is of a texture from the key it was found by
+/// (`crate::descriptor::stage::Taken::is_texture`) with no look at the view.
+#[inline]
+pub(crate) fn opt_list_one_look() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_LIST_ONE_LOOK",
+        "table list entries: one record read, texture flag from the key",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
