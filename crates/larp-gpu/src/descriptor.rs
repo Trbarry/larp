@@ -1510,6 +1510,71 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// The view entry `i` held at `generation` (a view of a resource object,
+/// kind 0), if a release has ended it since ([`forget`]) and the entry was
+/// given to no other view after: what a slot still showing it was made
+/// from, for the kind of null that stands for it. Its resource is gone and
+/// is not to be read.
+pub(super) fn ended_view(i: u32, generation: u32) -> Option<View> {
+    if generation >> KIND_SHIFT != 0 || generation == 0 {
+        return None;
+    }
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == ((generation + 1) & GENERATIONS).max(1) && views.index.get(view) != Some(&i)).then(|| view.clone())
+}
+
+/// Slots of the shader-visible view heaps that show what the title has let
+/// go ([`host::HostHeap::find_stale`]), by heap. A pass over every slot:
+/// for a frame reset.
+pub(crate) struct Stale(Vec<(usize, Vec<(u32, u64, usize)>)>);
+
+impl Stale {
+    /// The slots found.
+    pub(crate) fn len(&self) -> usize {
+        self.0.iter().map(|h| h.1.len()).sum()
+    }
+}
+
+/// Finds the stale slots of every view heap: those showing a view the
+/// title ended, with `ended`, and those keeping a resource `pinned` names.
+pub(crate) fn find_stale(
+    ended: bool,
+    pinned: &dyn Fn(&windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool,
+) -> Stale {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut found = Vec::new();
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped), and the
+        // lock keeps them so.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            let slots = host.find_stale(ended, pinned);
+            if !slots.is_empty() {
+                found.push((at, slots));
+            }
+        }
+    }
+    Stale(found)
+}
+
+/// Makes the slots `stale` found null where they still show what they
+/// showed then ([`host::HostHeap::null_stale`]), in heaps that still
+/// exist: the number made null.
+pub(crate) fn null_stale(stale: &Stale) -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut nulled = 0;
+    for (at, slots) in &stale.0 {
+        if !heaps.iter().any(|&(_, _, h)| h == *at) {
+            continue;
+        }
+        // SAFETY: as in `find_stale`.
+        if let Some(Some(host)) = unsafe { &*(*at as *const Heap) }.host.get() {
+            nulled += host.null_stale(slots);
+        }
+    }
+    nulled
+}
+
 /// Diagnostics: what the record at a handle names ([`named`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) enum Named {
