@@ -169,6 +169,47 @@ pub(crate) fn opt_list_one_look() -> bool {
     )
 }
 
+/// A table list's entry whose record names no staged view (a constant
+/// view, a slot with no view, a view of another heap's) is looked up from
+/// the words the build read of its record (`crate::descriptor::Look`), not
+/// read again from its slot and stripe; so is an owed entry's at a later
+/// bind (`crate::draw`'s `read_entry`). Used with
+/// [`opt_list_one_look`] on only (off: the record read again, as before).
+#[inline]
+pub(crate) fn opt_record_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_RECORD_ONCE",
+        "table list entries: a record naming no staged view looked up from the build's read",
+    )
+}
+
+/// `crate::draw`'s `stage_lists` keeps the vectors of a table's entries
+/// read through views of their bytes and of its unsigned twins' kinds from
+/// bind to bind instead of allocating them where a table has any (port of
+/// upstream PR #2606's stage_lists part).
+#[inline]
+pub(crate) fn opt_list_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_LIST_SCRATCH", "table lists: per-table scratch vectors reused")
+}
+
+/// A bind whose pipeline, roots and heaps can never take the bind fast
+/// path (`crate::draw`'s `BindCache`: a stage that reads title memory by
+/// address, a sampler table, a half view's twin...) reads no key for it
+/// and does not look over its table lists for one: those reads could only
+/// miss, and nothing stored them (off: read at every bind, as before).
+#[inline]
+pub(crate) fn opt_bind_shape() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_BIND_SHAPE",
+        "binds that can never take the fast path: no key read, no list scan",
+    )
+}
+
 /// `crate::titleviews::shown` answers from the lock-free copy of the views'
 /// spans before taking the views' lock (off: the lock every time).
 #[inline]

@@ -1577,8 +1577,39 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    look(handle).staged()
+}
+
+/// A view's whole record as one read of its slot ([`read_record`]): what
+/// [`staged_record`] and [`view`] each read, for a caller that asks both of
+/// the same slot (`crate::draw`'s table lists: a record that names no staged
+/// view, a constant view or no view, is then looked up by its words with no
+/// second read of the slot and its stripe).
+#[derive(Clone, Copy)]
+pub(crate) struct Look {
+    words: [u32; 8],
+}
+
+/// The record at `handle` (a slot of a view heap), read once ([`Look`]).
+pub(crate) fn look(handle: u64) -> Look {
+    Look { words: read_record::<8>(handle) }
+}
+
+impl Look {
+    /// [`staged_record`] of the slot as read.
+    pub(crate) fn staged(&self) -> Option<Record> {
+        let [tag, i, generation, a, b, c, d, e] = self.words;
+        (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    }
+
+    /// [`view`] of the slot as read (the slot is not the null handle).
+    pub(crate) fn view(&self) -> Option<View> {
+        let [tag, i, generation, ..] = self.words;
+        if tag != VIEW_TAG {
+            return None;
+        }
+        view_at(i, generation)
+    }
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1946,6 +1977,37 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{normalize_placed_desc, shape_of};
+
+    /// A record read once ([`super::look`]) answers as the two reads it
+    /// stands for: [`super::staged_record`] and [`super::view`].
+    #[test]
+    fn one_look_answers_as_staged_record_and_view() {
+        use super::{View, look, staged_record, view, write_record};
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+        let mut slots = [Slot([0; 8]), Slot([0; 8]), Slot([0; 8]), Slot([0; 8])];
+        let handles: Vec<u64> = slots.iter_mut().map(|s| (&raw mut s.0) as u64).collect();
+        // A constant view, a view of a resource, a placed address's
+        // constants of no bytes, and a slot with no record (tag 0).
+        assert!(write_record(handles[0], View::Constant(0x7_0000_0100, 256)));
+        assert!(write_record(handles[1], View::Shader(0x5150_0000, None)));
+        assert!(write_record(handles[2], View::Constant(0, 0)));
+        for &handle in &handles {
+            let once = look(handle);
+            assert_eq!(once.view(), view(handle), "view of {handle:#x}");
+            let (a, b) = (once.staged(), staged_record(handle));
+            assert_eq!(a.is_some(), b.is_some(), "staged record of {handle:#x}");
+            if let (Some(a), Some(b)) = (a, b) {
+                assert_eq!((a.i, a.generation, a.carried), (b.i, b.generation, b.carried));
+            }
+        }
+        // A constant view names no staged view; its view is found by the
+        // same read.
+        assert!(look(handles[0]).staged().is_none());
+        assert!(matches!(look(handles[0]).view(), Some(View::Constant(0x7_0000_0100, 256))));
+        assert!(look(handles[1]).staged().is_some());
+        assert!(look(handles[3]).view().is_none() && look(handles[3]).staged().is_none());
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
