@@ -2297,6 +2297,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             // SAFETY: live D3D12 device.
                             crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
                         }
+                        driver_background(&dev);
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
@@ -2335,7 +2336,39 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    driver_background(&device);
     Ok(device)
+}
+
+/// `LARP_DRIVER_BACKGROUND=off` (perso, 2026-12-07): asks the driver to do no background work
+/// (`ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK)`). On NVIDIA that work is
+/// re-optimizing pipelines already made, on the runtime's "D3D Background Thread"s: profiles of a
+/// session showed ~3.5 cores of `nvgpucomp64.dll` there in play, every pipeline coming from the cache.
+/// On a laptop those cores take power the game's threads then lack. Unset or `on`: the driver's default.
+fn driver_background(device: &ID3D12Device) {
+    let word = std::env::var("LARP_DRIVER_BACKGROUND").unwrap_or_default().trim().to_ascii_lowercase();
+    if word != "off" {
+        if !word.is_empty() && word != "on" {
+            tracing::warn!("driver background work: LARP_DRIVER_BACKGROUND={word} is neither on nor off; the driver's default is kept");
+        }
+        return;
+    }
+    let Ok(device6) = device.cast::<ID3D12Device6>() else {
+        tracing::warn!("driver background work: no ID3D12Device6 on this device, left as the driver has it");
+        return;
+    };
+    // SAFETY: live device; no event, no answer asked for.
+    match unsafe {
+        device6.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            None,
+            None,
+        )
+    } {
+        Ok(()) => tracing::info!("driver background work: off (LARP_DRIVER_BACKGROUND=off), no background re-optimization of pipelines"),
+        Err(e) => tracing::warn!(error = %e, "driver background work: the driver refused to turn it off"),
+    }
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
