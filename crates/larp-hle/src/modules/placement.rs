@@ -280,22 +280,15 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), case and surrounding whitespace
-/// ignored: anything else is [`Mode::Fast`] (`explicit: false`), with a
-/// warning for a word that is none of the three. (perso: v1.2.3 has no
-/// `larp_core::switch::word_in`, which the PR reads it with.)
+/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
+/// reads it: anything else is [`Mode::Fast`] (`explicit: false`); only the
+/// word `fast` itself is `explicit: true`.
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    let Some(value) = value else { return Mode::Fast { explicit: false } };
-    let word = value.to_string_lossy().trim().to_ascii_lowercase();
-    match word.as_str() {
-        "title" => Mode::Title,
-        "free" => Mode::Free,
-        "fast" => Mode::Fast { explicit: true },
-        "" => Mode::Fast { explicit: false },
-        other => {
-            tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-            Mode::Fast { explicit: false }
-        }
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
+        Some("title") => Mode::Title,
+        Some("free") => Mode::Free,
+        Some("fast") => Mode::Fast { explicit: true },
+        _ => Mode::Fast { explicit: false },
     }
 }
 

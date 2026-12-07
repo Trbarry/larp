@@ -177,7 +177,7 @@ enum Command {
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["mb", "exes"])]
         remove: bool,
         /// Extra executable names to include alongside `larp.exe`.
         #[arg(long = "exe", value_name = "EXE")]
@@ -336,6 +336,23 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_remove_rejects_install_and_executable_arguments() {
+        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
+            let parsed = Cli::try_parse_from(["larp", "nv-profile", "--remove", args[0], args[1]]);
+            assert_eq!(
+                parsed.err().unwrap().kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--remove"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["larp", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
+                .is_ok()
+        );
     }
 }
 
