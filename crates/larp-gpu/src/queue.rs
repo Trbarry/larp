@@ -833,7 +833,9 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         RECHECK.store(false, Ordering::SeqCst);
         drain_held(all);
         drop(guard);
-        if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
+        // A caller that found `RELEASING` busy left its recheck to this pass; it
+        // is honoured whatever the flag reads now, or a flip would lose it.
+        if !RECHECK.load(Ordering::SeqCst) {
             break;
         }
         guard = match RELEASING.try_lock() {
@@ -859,7 +861,7 @@ fn release_held_at_present(late: bool) {
     }
     drain_held(true);
     drop(guard);
-    if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
+    if RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
 }
@@ -1627,6 +1629,7 @@ fn present_copied(all: &[CopiedPlane]) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    crate::ab::presented();
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }

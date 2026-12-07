@@ -1,11 +1,16 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
 //! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! disable it for A/B testing without rebuilding. To measure one in a single
+//! run, name it in `LARP_AB` (see `crate::ab`): it then flips on and off
+//! while the title runs.
 
 use std::sync::OnceLock;
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    if let Some(on) = crate::ab::pick(var) {
+        return on;
+    }
     *cell.get_or_init(|| {
         let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");

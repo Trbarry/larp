@@ -2840,6 +2840,9 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
+        // `LARP_AB` is read here, once, so a present with it unset costs one
+        // relaxed load.
+        crate::ab::init();
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
