@@ -10209,6 +10209,21 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        // The copy queue's uploads queued so far (`LARP_EARLY_COPY_FLUSH`,
+        // on unless 0): sent and signalled now, before the steps and the
+        // snapshots, so that the transfers run while this submission is
+        // prepared. A submission sent once the graphics queue has run dry
+        // otherwise stands behind a wait for copies that began only as it
+        // was sent. What is queued while it is prepared (the layer's writes
+        // into the fed heap, buffer objects used under an open lock) goes in
+        // the usual place below, behind these on the copy queue.
+        let early_owned = if crate::perf_flags::opt_early_copy_flush() {
+            let owned = self.copy_queue_sends(this_submission);
+            self.signal_copies();
+            owned
+        } else {
+            Vec::new()
+        };
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -10460,7 +10475,8 @@ impl Host {
         // the preparing instead of starting right before the lists. The
         // readback objects' bytes go to the graphics queue in their old
         // place, after `texture_send`.
-        let readback_owned = self.copy_queue_sends(this_submission);
+        let mut readback_owned = early_owned;
+        readback_owned.extend(self.copy_queue_sends(this_submission));
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.

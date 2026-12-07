@@ -57,6 +57,19 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// The copy queue's uploads queued before a submission is prepared go to
+/// the copy queue, signalled, at the start of its preparing
+/// (`crate::host`, `Host::submit`), not only once it is prepared.
+#[inline]
+pub(crate) fn opt_early_copy_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_EARLY_COPY_FLUSH",
+        "early copy-queue submission & immediate copy_fence signal",
+    )
+}
+
 /// An announcement's bytes are taken with the fed heap's lock let go
 /// (`crate::heapfeed`, `Feed`), not under it.
 #[inline]
