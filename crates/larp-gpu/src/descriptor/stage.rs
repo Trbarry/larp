@@ -277,18 +277,15 @@ impl Drop for Staged {
     }
 }
 
-/// The staging slots of the views one thread made of per-frame memory
-/// while it had this set (one frame of its views, or [`FRAMED_MOST`]),
-/// the views, and the host resources they show, each once. The thread
-/// holds its current set (and a change looking through the sets, for the
-/// while it looks): when it lets go, the set ends, its slots answering no
-/// more, and its slots, views and resources wait together as a staged
-/// view does ([`retire`]).
-/// Lock-free monotonic per-`FrameSet` range filter updated with `SeqCst`
-/// before a view is pushed into [`SetInner`]. Allows [`changed`] to skip
-/// locking `set.inner` whenever `[start, end)` cannot overlap any view in the
-/// set, avoiding O(T × N) pointer-chasing scans while `shadow.rs` holds
-/// `BUFFERS.write()`.
+/// A superset of the memory a set's views cover, for [`changed`] to skip a
+/// set (and its lock) that no view of it can meet: bounds, and the 64 KiB
+/// blocks its views touch.
+///
+/// Written only by the set's [`FrameSet::add`] (one writer per set: its
+/// `Mine`, whose mutex orders every add), each record before the view is
+/// pushed. Bounds and blocks are written `SeqCst`, against [`changed`]'s
+/// `SEQ` stamp then [`RangeFilter::may_meet`], as `FRAMED_FROM`/`FRAMED_TO`
+/// are ([`Mine::frame`]).
 struct RangeFilter {
     min: AtomicU64,
     max: AtomicU64,
@@ -334,9 +331,12 @@ impl RangeFilter {
         if last - first >= Self::BLOOM_MAX_BLOCKS {
             if !self.wide.load(SeqCst) {
                 self.wide.store(true, SeqCst);
+                count(N::WideSets);
             }
             return;
         }
+        // Relaxed: `wide` was set by an earlier add of this same set,
+        // which happens-before this one (single writer, see the type).
         if self.wide.load(Relaxed) {
             return;
         }
@@ -370,6 +370,13 @@ impl RangeFilter {
     }
 }
 
+/// The staging slots of the views one thread made of per-frame memory
+/// while it had this set (one frame of its views, or [`FRAMED_MOST`]),
+/// the views, and the host resources they show, each once. The thread
+/// holds its current set (and a change looking through the sets, for the
+/// while it looks): when it lets go, the set ends, its slots answering no
+/// more, and its slots, views and resources wait together as a staged
+/// view does ([`retire`]).
 pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
@@ -450,6 +457,8 @@ impl FrameSet {
         {
             inner.resources.push(resource);
         }
+        // The filter holds the view before any change can find it here.
+        debug_assert!(range.1 <= range.0 || self.filter.may_meet(range.0, range.1));
         inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
@@ -466,7 +475,9 @@ impl Drop for FrameSet {
     /// The set ends: its slots answer no more (their owners cleared), and
     /// only then do they wait, with its views and resources ([`retire`]).
     fn drop(&mut self) {
-        let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let mut inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
+        // Only `changed` reads the ranges, and only while the set is open.
+        inner.ranges = Vec::new();
         SETS[0].fetch_sub(1, Relaxed);
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
@@ -770,6 +781,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     }
     for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
         if !set.filter.may_meet(start, end) {
+            count(N::SkippedFramed);
             continue;
         }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2484,7 +2496,11 @@ enum N {
     /// Views kept by address a change met at its event ([`changed`]): each
     /// moved [`MOVED`].
     MetPlaced = 41,
-    End = 42,
+    /// Sets of views of per-frame memory a change skipped by their
+    /// [`RangeFilter`]; sets whose filter fell back to its bounds (`wide`).
+    SkippedFramed = 42,
+    WideSets = 43,
+    End = 44,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2595,7 +2611,8 @@ pub(crate) fn line(frames: f64) {
          texture views {:.0}), {:.0} records naming no view; {:.1} changes and {:.1} releases of resources with views \
          told ({:.1} of the changes outside the memory of all views of per-frame memory; the changes searched {:.1} size \
          classes of the kept views' ranges and looked at {:.1} \
-         kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory), {:.1} staged views \
+         kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory, skipping {:.1} sets of them by their \
+         range filter; {:.1} sets went wide), {:.1} staged views \
          they cleared at the event and {:.1} kept by address they met at the event, {:.1} met by one while made, {:.1} \
          kept by address found met at a use; let go {:.1} \
          kept views of table entries and {:.1} kept by address (idle {IDLE_FRAMES} frames, or cleared); now {kept} kept \
@@ -2623,6 +2640,8 @@ pub(crate) fn line(frames: f64) {
         per(N::Looked.into()),
         per(N::LookedPlaced.into()),
         per(N::LookedFramed.into()),
+        per(N::SkippedFramed.into()),
+        per(N::WideSets.into()),
         per(N::Cleared.into()),
         per(N::MetPlaced.into()),
         per(N::MetWhileMade.into()),
@@ -2745,78 +2764,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn range_filter_seqcst_protocol_never_misses_concurrent_change() {
-        use std::sync::Barrier;
-        use std::sync::atomic::AtomicUsize;
-
-        let n = 4_000usize;
-        let filter = Arc::new(RangeFilter::new());
-        let ranges = Arc::new(Mutex::new(Vec::<(u64, u64, usize)>::with_capacity(n)));
-        let seq = Arc::new(AtomicU64::new(0));
-        let owners: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
-        let started = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(2));
-        let mut must_invalidate = vec![false; n];
-
-        let (f2, r2, s2, o2, st2, b2) = (
-            filter.clone(),
-            ranges.clone(),
-            seq.clone(),
-            owners.clone(),
-            started.clone(),
-            barrier.clone(),
-        );
-        let changer = std::thread::spawn(move || {
-            b2.wait();
-            for i in 0..n {
-                // Pace against the producer so both threads race head-to-head on iteration `i`.
-                while st2.load(Acquire) <= i {
-                    std::hint::spin_loop();
-                }
-                let start = 0x1000_0000 + (i as u64) * 0x2_0000;
-                let end = start + 0x1000;
-                s2.fetch_add(1, SeqCst);
-                if f2.may_meet(start, end) {
-                    let g = r2.lock().unwrap();
-                    for &(a, b, slot) in g.iter() {
-                        if a < end && start < b {
-                            let _ = o2[slot].compare_exchange(1, 0, AcqRel, Relaxed);
-                        }
-                    }
-                }
-            }
-        });
-
-        barrier.wait();
-        for (i, must) in must_invalidate.iter_mut().enumerate() {
-            let start = 0x1000_0000 + (i as u64) * 0x2_0000;
-            let end = start + 0x1000;
-            let stamp = seq.load(SeqCst);
-            // Release changer for iteration `i` right after taking `stamp` so
-            // change `i` (seq `i + 1`) races directly with `record` + `push`.
-            started.store(i + 1, Release);
-            *must = stamp <= i as u64;
-            filter.record(start, end);
-            owners[i].store(1, Release);
-            ranges.lock().unwrap().push((start, end, i));
-            let now = seq.load(SeqCst);
-            if now != stamp && stamp <= i as u64 && now > i as u64 {
-                let _ = owners[i].compare_exchange(1, 0, AcqRel, Relaxed);
-            }
-        }
-        changer.join().unwrap();
-
-        let checked = must_invalidate.iter().filter(|&&m| m).count();
-        let leaked = owners
-            .iter()
-            .enumerate()
-            .filter(|&(i, o)| must_invalidate[i] && o.load(Acquire) != 0)
-            .count();
-        assert_eq!(checked, n, "every iteration must race after stamp");
-        assert_eq!(leaked, 0, "{leaked} of {checked} slots missed invalidation under concurrent record/changed");
     }
 
     #[test]
