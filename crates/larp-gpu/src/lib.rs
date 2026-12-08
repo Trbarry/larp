@@ -77,6 +77,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod f16probe;
 mod ab;
 mod perf_flags;
 pub mod dxgi;

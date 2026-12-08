@@ -123,11 +123,14 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia, user_zero_switch};
+pub use lower::{
+    F16_PROBE_UAV, f16_probe_inputs, f16_probe_shader, f16_reference, host_native_f16, host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave,
+    set_host_native_f16, set_host_nvidia, user_zero_switch,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_SLOT_MASK, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -174,6 +177,12 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether table words carry their raw view's alignment shift in bits 29..=30 (the host packs
+/// them, translations unpack them): `LARP_SHADER_OPT` bit 65536 ([`bitcode::opt::PACKED_SHIFTS`]).
+pub fn packed_table_shifts() -> bool {
+    shader_opt() & bitcode::opt::PACKED_SHIFTS != 0
+}
+
 /// `LARP_NATIVE_F16_RNE=1`: an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
 /// `rtz`: about 42 integer operations on the bits) takes about 18 operations with the native
 /// half type (SM 6.2; the module already says SM 6.6): the f32 adder rounds the value to the half
@@ -185,6 +194,57 @@ pub fn loop_report() -> bool {
 pub fn native_f16_rne() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
+}
+
+/// Adaptive Wave32 mesh shader `LocalSize=32` folding mode (`LARP_MESH_LS32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeshLs32 {
+    /// Default disabled (`0`/`off`/`false`/`no` or unset): keep console mesh workgroup size (`[128, 1, 1]`).
+    Off = 0,
+    /// Opt-in adaptive mode (`auto`/`1`/`on`/`true`/`yes`): fold proven lane-independent, zero-LDS,
+    /// zero-barrier, zero-UAV-write mesh shaders with compact output storage (`<= 8 KiB`,
+    /// e.g. depth/shadow/lightweight geometry) to `[32, 1, 1]` single-warp multi-pass execution,
+    /// keeping heavy high-attribute G-Buffer / foliage mesh shaders (`> 8 KiB`) at `[128, 1, 1]`
+    /// to preserve SM active-warp latency hiding.
+    Auto = 1,
+    /// Explicit A/B mode (`all`): fold all proven safe zero-LDS, zero-barrier, zero-UAV-write,
+    /// lane-independent mesh shaders regardless of output byte size.
+    All = 2,
+}
+
+fn parse_mesh_ls32(value: Option<&str>) -> MeshLs32 {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("auto")
+                || v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            MeshLs32::Auto
+        }
+        Some(v) if v.eq_ignore_ascii_case("all") => MeshLs32::All,
+        _ => MeshLs32::Off,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MESH_LS32: std::cell::Cell<Option<MeshLs32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_MESH_LS32` (opt-in, default [`MeshLs32::Off`]; `auto`/`1`/`on`/`true`/`yes` enables
+/// adaptive `<= 8 KiB` folding, `all` folds every proven-safe mesh for A/B testing):
+/// controls Wave32 single-warp `LocalSize=32` folding for formally-proven-safe mesh shaders.
+/// Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
+pub fn mesh_ls32() -> MeshLs32 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MESH_LS32.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<MeshLs32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mesh_ls32(std::env::var("LARP_MESH_LS32").ok().as_deref()))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -206,8 +266,22 @@ pub fn native_f16_rne() -> bool {
 ///   2048 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
 ///   calls into wide loads and folds `UMin` clamps a bound already meets
 ///   (port of #1509).
-///   Every default pass but one: `0xc7f` without that bit (`0x87f` without
-///   1024, `0x47f` without 2048).
+///   4096 `v_rcp_f32` as `fdiv arcp` (the host's approximate reciprocal; the
+///   console's is within 1 ULP too).
+///   8192 drops a float max/min's `-0 < +0` fix-up where it never fires,
+///   changes nothing, or no use sees the sign of the zero.
+///   16384 `v_med3_f32` of two constants whose range holds no zero as a max
+///   and a min.
+///   32768 `s_buffer_load_dwordx2..x16` through a raw view as loads of up to
+///   four dwords (port of #2691).
+///   65536 a table's raw views take their alignment shift from bits 29..=30
+///   of the table word the host packs, not from `t<SLOT_SHIFTS>` (port of #2692).
+///   131072 a table's descriptor at a static aligned offset read from a base
+///   made once in the entry block (port of #2805).
+///   Every default pass but one: `0x3fc7f` without that bit (`0x3f87f` without
+///   1024, `0x3f47f` without 2048, `0x3ec7f` without 4096, `0x3dc7f` without
+///   8192, `0x3bc7f` without 16384, `0x37c7f` without 32768, `0x2fc7f` without
+///   65536, `0x1fc7f` without 131072).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -1314,7 +1388,8 @@ mod tests {
         use super::bitcode::opt::{ALL, BARRIERS, HOIST, LICM, OPT_IN};
 
         assert_eq!(parse_shader_opt(None) & OPT_IN, 0);
-        assert_eq!(parse_shader_opt(Some("0xffff")), ALL);
+        assert_eq!(parse_shader_opt(Some("0xffffffff")), ALL);
+        assert_eq!(parse_shader_opt(Some("0xffff")), ALL & 0xffff);
         assert_eq!(parse_shader_opt_licm(None), 0);
         assert_eq!(parse_shader_opt_licm(Some("")), 0);
         assert_eq!(parse_shader_opt_licm(Some("0")), 0);
@@ -1329,5 +1404,45 @@ mod tests {
         assert_eq!(parse_shader_opt_licm(Some("0x380")), LICM | BARRIERS | HOIST);
         assert_eq!(parse_shader_opt_licm(Some("0x18f")), LICM | BARRIERS);
         assert_eq!(parse_shader_opt_licm(Some("invalid")), 0);
+    }
+}
+
+#[cfg(test)]
+mod mesh_ls32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_ls32_defaults_off_and_honors_auto_and_all() {
+        assert_eq!(parse_mesh_ls32(None), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("0")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("off")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("FALSE")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some(" no ")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("invalid")), MeshLs32::Off);
+
+        assert_eq!(parse_mesh_ls32(Some("auto")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some(" AUTO ")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("1")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("on")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("TRUE")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some(" yes ")), MeshLs32::Auto);
+
+        assert_eq!(parse_mesh_ls32(Some("all")), MeshLs32::All);
+        assert_eq!(parse_mesh_ls32(Some(" ALL ")), MeshLs32::All);
+
+        struct Reset(Option<MeshLs32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_MESH_LS32.set(self.0);
+            }
+        }
+        let _guard = Reset(TEST_MESH_LS32.get());
+        TEST_MESH_LS32.set(Some(MeshLs32::Off));
+        assert_eq!(mesh_ls32(), MeshLs32::Off);
+        TEST_MESH_LS32.set(Some(MeshLs32::Auto));
+        assert_eq!(mesh_ls32(), MeshLs32::Auto);
+        TEST_MESH_LS32.set(Some(MeshLs32::All));
+        assert_eq!(mesh_ls32(), MeshLs32::All);
     }
 }

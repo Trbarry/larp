@@ -61,6 +61,12 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    #[cfg(test)]
+    pub(super) table_lshr5: usize,
+    #[cfg(test)]
+    pub(super) entry_base_lshr5: usize,
+    #[cfg(test)]
+    pub(super) shared_base_offsets: Vec<u32>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -552,6 +558,9 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// Pre-shifted byte base `((user_data[param] >> 5) << 2)` in `t<SLOT_TABLES>`,
+    /// emitted once in the entry block per `RootType::Table` root parameter.
+    table_byte_bases: HashMap<usize, V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2570,6 +2579,179 @@ pub fn host_uses_wave32() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+/// Whether the host GPU's own f32-to-f16 conversion (`fptrunc float to half`) was seen to round
+/// to nearest even, f16 denormals included, by the probe the host runs when it makes its device
+/// (`larp-gpu` `f16probe`, over [`f16_probe_inputs`]); see [`set_host_native_f16`].
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_native_f16`] as if the probe said so.
+    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Says whether the host's `fptrunc` passed the f16 probe (the host's device must also run
+/// native 16-bit operations). `LARP_NATIVE_F16=0` keeps the conversions on the bits whatever
+/// the probe said.
+pub fn set_host_native_f16(passed: bool) {
+    HOST_NATIVE_F16.store(passed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether f32 results narrowed to f16 take the host's conversion ([`f16_native`]): the probe
+/// passed and `LARP_NATIVE_F16` is not `0`. Part of the translation: the shader cache keys on it.
+pub fn host_native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NATIVE_F16.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16").ok().as_deref().map(str::trim), Some("0")));
+    !off && HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `f` (an f32) narrowed to an f16 in the low bits, as `Lower::f16_bits` makes it, with the
+/// host's conversion where [`host_native_f16`]: `fptrunc` rounds to nearest even (f32
+/// denormals, below half the least f16 denormal, give a zero of their sign either way; from
+/// 65520 up, infinity). Toward zero (`rtz`), a conversion that went up in magnitude (its value,
+/// widened back exactly, above |f|) steps one down: the largest half for an overflow, infinity
+/// for infinity. A NaN takes the console's form, its payload's top quieted (the host's may be
+/// another NaN). About 12 operations to nearest, 17 toward zero, against 41 and 25 on the bits.
+pub(super) fn f16_native(s: &mut super::shader::Shader, c: usize, f: V, rtz: bool) -> V {
+    let i32t = s.t.i32;
+    let x = s.m.cast(c, Cast::Bitcast, f, i32t);
+    let (half, i16t) = (s.m.half(), s.m.int(16));
+    let h = s.m.cast(c, Cast::FpTrunc, f, half);
+    let hb = s.m.cast(c, Cast::Bitcast, h, i16t);
+    let hb = s.m.cast(c, Cast::ZExt, hb, i32t);
+    s.flags |= super::shader::flags::NATIVE_16;
+    let m = s.m.i32(0x7FFF_FFFF);
+    let a = s.m.bin(c, Bin::And, x, m);
+    let k16 = s.m.i32(16);
+    let sign = s.m.bin(c, Bin::LShr, x, k16);
+    let m = s.m.i32(0x8000);
+    let sign = s.m.bin(c, Bin::And, sign, m);
+    let m = s.m.i32(0x7FFF);
+    let mut r = s.m.bin(c, Bin::And, hb, m);
+    if rtz {
+        // (widened by `legacyF16ToF32` of the bits: NVIDIA's compiler folds `fpext` of
+        // the `fptrunc` back to the f32)
+        let f32t = s.t.f32;
+        let back = s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[r]);
+        let back = s.m.cast(c, Cast::Bitcast, back, i32t);
+        let m = s.m.i32(0x7FFF_FFFF);
+        let back = s.m.bin(c, Bin::And, back, m);
+        // (magnitudes of floats that are not NaNs order as their bits do)
+        let up = s.m.cmp(c, pred::IUGT, back, a);
+        let up = s.m.cast(c, Cast::ZExt, up, i32t);
+        r = s.m.bin(c, Bin::Sub, r, up);
+    }
+    let inf = s.m.i32(0x7F80_0000);
+    let is_nan = s.m.cmp(c, pred::IUGT, a, inf);
+    let k13 = s.m.i32(13);
+    let payload = s.m.bin(c, Bin::LShr, a, k13);
+    let low10 = s.m.i32(0x3FF);
+    let payload = s.m.bin(c, Bin::And, payload, low10);
+    let quiet = s.m.i32(0x7E00);
+    let nan = s.m.bin(c, Bin::Or, payload, quiet);
+    let r = s.m.select(c, is_nan, nan, r);
+    s.m.bin(c, Bin::Or, r, sign)
+}
+
+/// The probe of the host's f32-to-f16 conversion ([`set_host_native_f16`]): the f32 bits it
+/// converts; each with [`f16_reference`] to nearest even and toward zero.
+pub fn f16_probe_inputs() -> Vec<u32> {
+    let half_value = |h: u32| -> f32 {
+        if h < 0x400 {
+            return h as f32 * 2f32.powi(-24);
+        }
+        (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi((h >> 10) as i32 - 15)
+    };
+    let mut xs = Vec::new();
+    for h in (0u32..0x7C00).step_by(3) {
+        let (lo, hi) = (half_value(h), if h + 1 < 0x7C00 { half_value(h + 1) } else { 65536.0 });
+        let mid = ((f64::from(lo) + f64::from(hi)) / 2.0) as f32;
+        for b in [lo.to_bits(), mid.to_bits()] {
+            for x in [b.wrapping_sub(1), b, b + 1] {
+                xs.extend([x, x | 0x8000_0000]);
+            }
+        }
+    }
+    for x in [
+        0, 1, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001, 0x3380_0000, 0x3880_0000, 0x387F_FFFF,
+        0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x477F_FFFF, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000,
+        0x7F80_0001, 0x7FC0_0000, 0x7FC0_2000, 0x7FFF_FFFF,
+    ] {
+        xs.extend([x, x | 0x8000_0000]);
+    }
+    xs
+}
+
+/// The console's f16 of f32 bits `x` (RDNA2 `v_cvt_f16_f32`): to nearest even or toward zero
+/// (`rtz`); f32 denormals read as zero; a NaN keeps the top of its payload, quieted.
+pub fn f16_reference(x: u32, rtz: bool) -> u32 {
+    let sign = (x >> 16) & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | ((a >> 13) & 0x3FF);
+    }
+    if a == 0x7F80_0000 {
+        return sign | 0x7C00;
+    }
+    if a < 0x0080_0000 {
+        return sign;
+    }
+    let v = f64::from(f32::from_bits(a)) * f64::from(1u32 << 24); // in units of 2^-24
+    let h = if a < 0x3880_0000 {
+        let q = if rtz { v.trunc() } else { v.round_ties_even() };
+        q as u32
+    } else {
+        let (m, e) = (a & 0x007F_FFFF, (a >> 23) - 112);
+        let mut h = (e << 10) | (m >> 13);
+        let rest = m & 0x1FFF;
+        if !rtz && (rest > 0x1000 || (rest == 0x1000 && h & 1 == 1)) {
+            h += 1;
+        }
+        h
+    };
+    let h = if h >= 0x7C00 { if rtz { 0x7BFF } else { 0x7C00 } } else { h };
+    sign | h
+}
+
+/// The register (in [`super::shader::ROOT_CBV_SPACE`]) of the probe's one root view.
+pub const F16_PROBE_UAV: u8 = 0;
+
+/// The probe's compute shader ([`set_host_native_f16`]): 64 threads a group, thread `i` reads
+/// dword `i` of the raw root view `u<F16_PROBE_UAV>` (space [`super::shader::ROOT_CBV_SPACE`])
+/// and writes at dword `count + i` [`f16_native`] of it, to nearest even in the low half and
+/// toward zero in the high half. Dispatch `count.div_ceil(64)` groups over `2 * count` dwords
+/// (`count` a multiple of 64).
+pub fn f16_probe_shader(count: u32) -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let b = s.entry;
+    let i32t = s.t.i32;
+    let k0 = s.m.i32(0);
+    let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+    let h = s.root_uav_handle(F16_PROBE_UAV);
+    let four = s.m.i32(4);
+    let byte = s.m.bin(b, Bin::Mul, tid, four);
+    let (iu, mask, align) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+    let res_ret = s.t.res_ret;
+    let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h, byte, iu, mask, align]);
+    let f = s.m.extract(b, r, 0);
+    let rne = f16_native(&mut s, b, f, false);
+    let rtz = f16_native(&mut s, b, f, true);
+    let k16 = s.m.i32(16);
+    let hi = s.m.bin(b, Bin::Shl, rtz, k16);
+    let out = s.m.bin(b, Bin::Or, rne, hi);
+    let past = s.m.i32(4 * count);
+    let at = s.m.bin(b, Bin::Add, byte, past);
+    let void = s.t.void;
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, iu, out, iu, iu, iu, mask, align]);
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let ops: Vec<&Operand> = match &i.fields {
@@ -3111,6 +3293,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            table_byte_bases: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -3922,6 +4105,34 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        #[cfg(test)]
+        let (table_lshr5, entry_base_lshr5, shared_base_offsets) = {
+            // Run the exact module optimisation pass that `finish()` executes so the
+            // stats below inspect the post-optimisation IR (`finish()` re-running on an
+            // already-optimised module is idempotent).
+            let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+            if passes != 0 {
+                self.s.m.optimise(passes);
+            }
+            let table_handle = self
+                .s
+                .root_srvs
+                .iter()
+                .find(|r| r.0 == super::shader::SLOT_TABLES)
+                .map(|&(_, h)| h);
+            let lshr5 = self.s.m.bin_const_count(Bin::LShr, 5);
+            let (entry_lshr, offs) = self.table_byte_bases.values().fold(
+                (0usize, Vec::new()),
+                |(acc_lshr, mut acc_offs), &base_byte| {
+                    let (lshr, o) = self.s.m.entry_table_base_stats(base_byte, table_handle);
+                    acc_offs.extend(o);
+                    acc_offs.sort_unstable();
+                    acc_offs.dedup();
+                    (acc_lshr + lshr, acc_offs)
+                },
+            );
+            (lshr5, entry_lshr, offs)
+        };
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3929,6 +4140,12 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            #[cfg(test)]
+            table_lshr5,
+            #[cfg(test)]
+            entry_base_lshr5,
+            #[cfg(test)]
+            shared_base_offsets,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -5216,6 +5433,9 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if host_native_f16() {
+            return f16_native(&mut self.s, c, f, rtz);
+        }
         if !rtz && super::native_f16_rne() {
             return self.f16_bits_native_rne(f);
         }
@@ -5356,6 +5576,27 @@ impl<'a> Lower<'a> {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
                 return self.binary(36, raised, hi);
+            }
+        }
+        // Two constants k1, k2 (not NaNs) and a value x: the median is x clamped to
+        // [min(k1, k2), max(k1, k2)], and for a NaN x the least of the three is the low
+        // end, which the host's maximum (skipping the NaN) and minimum give as well.
+        if super::shader_opt() & super::bitcode::opt::MED3 != 0 {
+            let k = |v: V| self.s.m.float_value(v).filter(|&k| !f32::from_bits(k).is_nan());
+            let split = match (k(a), k(b), k(third)) {
+                (Some(x), Some(y), None) => Some((x, y, third)),
+                (Some(x), None, Some(y)) => Some((x, y, b)),
+                (None, Some(x), Some(y)) => Some((x, y, a)),
+                _ => None,
+            };
+            if let Some((x, y, v)) = split {
+                let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
+                let (lo, hi) = if fx <= fy { (x, y) } else { (y, x) };
+                if f32::from_bits(lo) > 0.0 || f32::from_bits(hi) < 0.0 {
+                    let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+                    let t = self.binary(35, v, lo);
+                    return self.binary(36, t, hi);
+                }
             }
         }
         let lo = self.binary(36, a, b);
@@ -8467,7 +8708,9 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(Self::smem_width());
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
@@ -8475,7 +8718,7 @@ impl<'a> Lower<'a> {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     b,
@@ -8485,9 +8728,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for j in 0..n {
+                    let x = self.s.m.extract(b, r, j);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
+                k += n;
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -8511,14 +8757,16 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(Self::smem_width());
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     c,
@@ -8528,9 +8776,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for j in 0..n {
+                    let x = self.s.m.extract(c, r, j);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                }
+                k += n;
             }
             return Ok(());
         }
@@ -8546,29 +8797,36 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let r = self.constants_row(h, at, byte >> 4);
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+            if let Some(base) = constant {
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                for k in 0..count {
+                    let byte = base + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => r,
+                        None => {
+                            let r = self.constants_row(h, at, byte >> 4);
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                let mut k = 0;
+                while k < count {
+                    let n = (count - k).min(Self::smem_width());
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let r = self.constants_dwords(h, at, a, n);
+                    for j in 0..n {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
                     }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
-                    }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                    k += n;
+                }
             }
             return Ok(());
         }
@@ -9586,6 +9844,10 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            if super::packed_table_shifts() && self.through_tables(src, false) {
+                let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+                return self.s.m.bin(self.cur, Bin::And, index, mask);
+            }
             return index;
         }
         if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
@@ -9652,9 +9914,10 @@ impl<'a> Lower<'a> {
     /// whether its top bit says the bytes lie in the heap view
     /// ([`super::shader::CONSTANTS_IN_HEAP`],
     /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
-    /// read them through, the heap view's then and else the word; and the
-    /// byte at which they begin in the heap view (the low 28 bits, in units
-    /// of 16 bytes), which means nothing otherwise.
+    /// read them through, the heap view's then and else the word with its
+    /// packed shift bits masked off ([`super::shader::TABLE_SLOT_MASK`]); and
+    /// the byte at which they begin in the heap view (the low 28 bits, in
+    /// units of 16 bytes), which means nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -9662,7 +9925,13 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        let clean = if super::packed_table_shifts() {
+            let slot_mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+            self.s.m.bin(c, Bin::And, entry, slot_mask)
+        } else {
+            entry
+        };
+        let slot = self.s.m.select(c, in_heap, heap_view, clean);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -9780,23 +10049,37 @@ impl<'a> Lower<'a> {
     /// as a constant buffer's rows are read) of the constants at byte `at`
     /// of raw buffer `h` ([`Self::table_constants`]).
     fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+        let r = self.constants_dwords(h, at, a, 1);
+        let x = self.s.m.extract(self.cur, r, 0);
+        self.as_int(x)
+    }
+
+    /// How many dwords of an `s_buffer_load` one raw load reads: 4 with `opt::WIDE_SMEM`
+    /// (port of #2691; a raw load's bounds are taken per dword, so a load running past
+    /// the view's end gives the dwords inside it and zeros, as dword loads do), else 1.
+    fn smem_width() -> u32 {
+        if super::shader_opt() & super::bitcode::opt::WIDE_SMEM != 0 { 4 } else { 1 }
+    }
+
+    /// `n` (`1..=4`) consecutive dwords starting at computed byte `a` (taken
+    /// down to a dword's start, as a constant buffer's rows are read) of the
+    /// constants at byte `at` of raw buffer `h` ([`Self::table_constants`]).
+    fn constants_dwords(&mut self, h: V, at: V, a: V, n: u32) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
         let byte = self.s.m.bin(c, Bin::Add, at, a);
         let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
+        let mask = self.s.m.i8((1u8 << n) - 1);
         let align = self.s.m.i32(4);
-        let r = self.s.op(
+        self.s.op(
             c,
             "rawBufferLoad.f32",
             Attr::ReadOnly,
             self.s.t.res_ret,
             139,
             &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        )
     }
 
     /// A read of the table's constant view `src` names, for
@@ -10030,14 +10313,25 @@ impl<'a> Lower<'a> {
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
     /// through a table's list, the offset of its bytes in the heap view
-    /// where the word names them there ([`Self::in_heap`]), as the raw
-    /// handle of [`Self::listed`] is then the heap view's.
+    /// where the word names them there ([`Self::in_heap`]), or the 2-bit
+    /// alignment shift (0, 4, 8 or 12 bytes) packed into bits 29..=30 of the
+    /// table word when every leaf of `src` comes from a table (avoiding a
+    /// dependent load from `t<SLOT_SHIFTS>`).
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        if super::packed_table_shifts() && self.through_tables(src, true) {
+            let (in_heap, _, offset) = self.in_heap(index);
+            let c = self.cur;
+            let k27 = self.s.m.i32(27);
+            let k12 = self.s.m.i32(12);
+            let packed = self.s.m.bin(c, Bin::LShr, index, k27);
+            let packed = self.s.m.bin(c, Bin::And, packed, k12);
+            return self.s.m.select(c, in_heap, offset, packed);
+        }
+        let (in_heap, slot, offset) = self.in_heap(index);
+        let shift = self.shift_at(if super::packed_table_shifts() { slot } else { index });
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -10184,6 +10478,59 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, at, sampler))
     }
 
+    /// The byte offset of a `RootType::Table` parameter's list in `t<SLOT_TABLES>`,
+    /// computed once in the entry block as `((user_data >> 5) << 2)`.
+    ///
+    /// Bit-exactness proof (no low-bit carry and no 32-bit wrap):
+    /// 1. No low-5-bit carry: the caller guards `(total & 31) == 0`, so `total`'s low
+    ///    5 bits are zero and `user_data + total` cannot carry into bit 5 regardless
+    ///    of `user_data`'s low 5 bits (even for a non-32-byte-aligned value such as `16`).
+    /// 2. No 32-bit wrap (`crates/larp-gpu/src/draw.rs` `LIST_MOST = 1 << 14` at line
+    ///    1417, `stage_lists` at line 5138, single-chunk check at line 5397,
+    ///    `(p.offset * 8) as u32` at line 5404; `crates/larp-gpu/src/host.rs`
+    ///    `SCRATCH_CHUNK = 4 << 20` at line 3788 and chunk placement at lines
+    ///    12451-12480): up to 64 root slots x `LIST_MOST` (16,384) x 4 B fits within
+    ///    `SCRATCH_CHUNK` (4 MiB), so `p.offset < 4 MiB` and `user_data = p.offset * 8
+    ///    < 32 MiB` (and fallback `draw.rs` `user_value` lines 2825, 2827-2836 yields
+    ///    `< 64 MiB` or `0`). Combined with `total <= 0x0100_0000` (16 MiB),
+    ///    `user_data + total < 80 MiB << 2^32`, so `((user_data + total) >> 5) << 2
+    ///    == ((user_data >> 5) << 2) + ((total >> 5) << 2)` holds bit-for-bit.
+    ///
+    /// Dynamic, unaligned (`total & 31 != 0`), sampler, and `> 16 MiB` offsets stay
+    /// on the exact wrapping `heap_slot` path.
+    fn table_byte_base(&mut self, param: usize, u: V) -> V {
+        if let Some(&v) = self.table_byte_bases.get(&param) {
+            return v;
+        }
+        let entry = self.s.entry;
+        let five = self.s.m.i32(5);
+        let two = self.s.m.i32(2);
+        let slot = self.s.m.bin(entry, Bin::LShr, u, five);
+        let base_byte = self.s.m.bin(entry, Bin::Shl, slot, two);
+        self.table_byte_bases.insert(param, base_byte);
+        base_byte
+    }
+
+    /// Reads one host view slot dword from `t<SLOT_TABLES>` at byte offset `byte`.
+    fn load_table_slot(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -10195,6 +10542,29 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // Fast path relies on the host no-wrap invariant `user_data <= u32::MAX - 0x0100_0000`
+        // (debug-asserted in `larp-gpu::draw`: staged table lists in `stage_lists` stay `< 32 MiB`
+        // within a 4 MiB scratch chunk, and title-heap fallback offsets in `user_value` stay
+        // `< 64 MiB`), so `user_data + total` cannot wrap 32 bits for `total <= 16 MiB`.
+        if root == RootType::Table
+            && super::shader_opt() & super::bitcode::opt::TABLE_BASE != 0
+            && !sampler
+            && a.dynamic.is_none()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && (total & 31) == 0
+            && total <= 0x0100_0000
+            && let Val::I32(u) = self.user(a.param, 0)
+        {
+            let base_byte = self.table_byte_base(a.param, u);
+            let byte_off = (total >> 5) << 2;
+            let byte = if byte_off == 0 {
+                base_byte
+            } else {
+                let k = self.s.m.i32(byte_off);
+                self.s.m.bin(self.cur, Bin::Add, base_byte, k)
+            };
+            return Ok(self.load_table_slot(byte));
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -10242,20 +10612,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.load_table_slot(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -10896,10 +11253,13 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The hardware reciprocal is approximate (1 ULP). With `opt::RCP` the host may
+                // take its own approximate reciprocal too (`fdiv arcp`: one instruction where a
+                // correctly rounded division is a sequence of them); else this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let div = if super::shader_opt() & super::bitcode::opt::RCP != 0 { Bin::FDivArcp } else { Bin::SDiv };
+                let r = self.s.m.bin(c, div, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -12452,6 +12812,33 @@ impl<'a> Lower<'a> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                // Fast identity fold for literal all-ones mask (`-1`, Const(193)) in mesh
+                // shaders: eliminates redundant `countbits` + shift/mask chains at mesh
+                // shader entry while preserving exact console lane numbering (0..63).
+                // Part of `LARP_MESH_LS32` (#773): off with it.
+                if self.s.mesh.is_some()
+                    && super::mesh_ls32() != super::MeshLs32::Off
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
+                {
+                    let lane = self.console_lane();
+                    if !self.x.native.wave64 {
+                        return Ok(if name == "v_mbcnt_lo_u32_b32" {
+                            self.s.m.bin(c, Bin::Add, lane, b)
+                        } else {
+                            b
+                        });
+                    }
+                    let k32 = k(self, 32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let count = if name == "v_mbcnt_lo_u32_b32" {
+                        self.s.m.select(c, low, lane, k32)
+                    } else {
+                        let zero = k(self, 0);
+                        let high = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        self.s.m.select(c, low, zero, high)
+                    };
+                    return Ok(self.s.m.bin(c, Bin::Add, count, b));
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 let mut every_lane = false;
@@ -16276,5 +16663,230 @@ mod native_rne_tests {
         }
         let e = (h >> 10) as i32 - 15;
         (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi(e)
+    }
+}
+
+#[cfg(test)]
+mod table_preshift_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x02 << 18) | (u32::from(dst) << 6) | (u32::from(base) >> 1),
+            (125 << 25) | (byte_off & 0x001F_FFFF),
+        ]
+    }
+
+    fn s_load_dwordx4_reg(dst: u8, base: u8, soff: u8) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x02 << 18) | (u32::from(dst) << 6) | (u32::from(base) >> 1),
+            u32::from(soff) << 25,
+        ]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    #[test]
+    fn static_table_slot_uses_preshifted_entry_base() {
+        #[derive(Clone, Copy)]
+        enum Extra {
+            None,
+            Unaligned16,
+            Dynamic,
+        }
+        let run = |extra: Extra| -> super::Lowered {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            // Two static 32-byte-aligned table entries at byte offsets 32 and 64 (slots 1 and 2).
+            words.extend_from_slice(&s_load_dwordx4_off(8, 4, 32));
+            words.extend_from_slice(&s_load_dwordx4_off(12, 4, 64));
+            words.push(vop1(0x001, 1, 0));
+            words.push(vop1(0x001, 2, 1));
+            words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+            words.extend_from_slice(&buffer_store_dword(2, 12, 4));
+            match extra {
+                Extra::None => {}
+                Extra::Unaligned16 => {
+                    // Static non-32-byte-aligned offset (`total = 16`, `total & 31 != 0`):
+                    // must fall back to the exact wrapping `heap_slot` path.
+                    words.extend_from_slice(&s_load_dwordx4_off(16, 4, 16));
+                    words.extend_from_slice(&buffer_store_dword(1, 16, 8));
+                }
+                Extra::Dynamic => {
+                    // Dynamic table entry indexed by root constant s3.
+                    words.extend_from_slice(&s_load_dwordx4_reg(16, 4, 3));
+                    words.extend_from_slice(&buffer_store_dword(1, 16, 8));
+                }
+            }
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 8,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 16,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = structure::structure(&p).expect("st");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = io::raise(&p, &native).expect("io");
+            let parts = super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            super::lower(&parts).expect("lower")
+        };
+
+        let static_only = run(Extra::None);
+        let with_unaligned = run(Extra::Unaligned16);
+        let with_dyn = run(Extra::Dynamic);
+        assert!(!static_only.dxil.is_empty());
+        assert!(!with_unaligned.dxil.is_empty());
+        assert!(!with_dyn.dxil.is_empty());
+        // Two static 32-byte-aligned table slots share 1 entry-block `base_byte` (`LShr(_, 5)` + `Shl(_, 2)`),
+        // whereas unaligned (`total = 16`) and dynamic slots keep their own wrapping `LShr(_, 5)` ops.
+        assert_eq!(
+            static_only.entry_base_lshr5, 1,
+            "entry block must emit exactly one LShr 5 feeding the hoisted table base_byte"
+        );
+        assert_eq!(
+            static_only.shared_base_offsets,
+            vec![4, 8],
+            "both static 32-byte-aligned table slots (32 -> +4, 64 -> +8) must share the single hoisted base_byte"
+        );
+        assert_eq!(
+            static_only.table_lshr5, 1,
+            "two static 32-byte-aligned table slots must share one entry-block LShr 5"
+        );
+        assert_eq!(with_unaligned.entry_base_lshr5, 1);
+        assert_eq!(with_unaligned.shared_base_offsets, vec![4, 8]);
+        assert!(
+            with_unaligned.table_lshr5 > 1,
+            "unaligned static table offset (total = 16) must fall back to wrapping LShr 5 (got {})",
+            with_unaligned.table_lshr5
+        );
+        assert_eq!(with_dyn.entry_base_lshr5, 1);
+        assert_eq!(with_dyn.shared_base_offsets, vec![4, 8]);
+        assert!(
+            with_dyn.table_lshr5 > 1,
+            "dynamic table slot must retain its own exact wrapping LShr 5 (got {})",
+            with_dyn.table_lshr5
+        );
+    }
+
+    #[test]
+    fn preshifted_table_byte_offset_is_bit_exact_under_host_contract() {
+        // Because the fast path requires `(total & 31) == 0` and `total <= 0x0100_0000`,
+        // `user_data + total` cannot carry from bits 0..5 regardless of `user_data`'s low
+        // 5 bits (including non-32-byte-aligned values such as 16), and cannot wrap 32 bits
+        // under the host's `< 64 MiB` bound (`draw.rs` / `host.rs`).
+        let user_bases = [
+            0u32,
+            1,
+            4,
+            16, // e.g. misaligned / sampler-sized stride
+            31,
+            32,
+            64,
+            0x0000_03E0,
+            0x0000_03F0,
+            0x001F_FFE0,
+            0x01FF_FFE0, // max 32B-aligned < 32 MiB (scratch chunk * 8)
+            0x01FF_FFFF, // max < 32 MiB with all low 5 bits set
+            0x03FF_FFE0, // max 32B-aligned < 64 MiB (2M view heap * 32)
+            0x03FF_FFFF, // max < 64 MiB with all low 5 bits set
+        ];
+        let aligned_totals = [
+            0u32,
+            32,
+            64,
+            96,
+            0x0000_1220,
+            0x00FF_FFE0,
+            0x0100_0000,
+        ];
+        for &u in &user_bases {
+            for &total in &aligned_totals {
+                assert_eq!(total & 31, 0);
+                let exact = (u.wrapping_add(total) >> 5) << 2;
+                let preshifted = ((u >> 5) << 2).wrapping_add((total >> 5) << 2);
+                assert_eq!(
+                    preshifted, exact,
+                    "mismatch for user_data={u:#x}, total={total:#x}"
+                );
+            }
+        }
+        // Explicit counterexample showing why `(total & 31) == 0` is required:
+        // for `user_data = 16` and `total = 16`, low-5-bit carry crosses bit 5.
+        let (u_mis, t_mis) = (16u32, 16u32);
+        assert_eq!((u_mis.wrapping_add(t_mis) >> 5) << 2, 4);
+        assert_eq!(((u_mis >> 5) << 2).wrapping_add((t_mis >> 5) << 2), 0);
     }
 }

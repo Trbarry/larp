@@ -461,6 +461,8 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    // And whether f16 narrowing takes the host's conversion (its probe, `crate::f16probe`).
+    hash.update(&[u8::from(larp_shader::emit::host_native_f16())]);
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
