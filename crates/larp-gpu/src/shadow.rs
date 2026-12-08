@@ -1645,6 +1645,141 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+
+/// Whether `s`, a copy with a card side ([`Shadow::card`]), may leave the
+/// card ([`demote_cold`]): a plain title buffer's mirrored copy (not
+/// memory the GPU owns, not the fed heap, not a buffer object's, not a
+/// readback's, not a window, not in a shared heap), nothing asked for it
+/// for `idle_ms` and [`DEMOTE_IDLE_FRAMES`] frames, and nothing of shader
+/// writes in the air: no declared range waiting for its copy-back, no
+/// flight, no change of the CPU's side not yet sent up, no send waiting for
+/// a fetch's merge. A lock another thread holds says "not now".
+fn demotable(s: &Shadow, idle_ms: u64) -> bool {
+    let Some(card) = &s.card else { return false };
+    if s.owned || s.fed || s.taken || s.pieces || s.window || s.mapped || s.uploaded.is_some() || s.readback.is_some() || s.slab.is_some() {
+        return false;
+    }
+    if !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, DEMOTE_IDLE_FRAMES) {
+        return false;
+    }
+    let quiet = |ok: Option<bool>| ok.unwrap_or(false);
+    quiet(s.pending.try_lock().ok().map(|p| p.list.is_empty()))
+        && quiet(s.flights.try_lock().ok().map(|f| f.0.is_empty()))
+        && quiet(card.dirty.try_lock().ok().map(|d| d.is_empty()))
+        && quiet(card.sent.try_lock().ok().map(|d| d.is_empty()))
+}
+
+
+/// Lets go of a copy held for a look only: if the look's hold was the last
+/// (every other holder let go meanwhile), the copy is retired behind the
+/// submissions in the air, as every copy is, not dropped on this thread.
+fn after_look(s: Arc<Shadow>) {
+    if let Some(last) = Arc::into_inner(s) {
+        crate::host::retire(Arc::new(last));
+    }
+}
+/// Frames nothing may have asked for a copy before it leaves the card
+/// ([`demote_cold`]), on top of the time.
+const DEMOTE_IDLE_FRAMES: u64 = 120;
+
+/// Title buffers' copies with a card side: how many, their card sides'
+/// bytes; of them, those [`demotable`] after `idle_ms`, and their bytes.
+/// For the relief's line (`crate::relief`). A walk of [`CARDED`] (some
+/// hundreds), each copy held for the look.
+pub(crate) fn card_copies(idle_ms: u64) -> [u64; 4] {
+    let carded: Vec<Arc<Shadow>> =
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    let mut out = [0u64; 4];
+    for s in carded {
+        let bytes = s.card.as_ref().map_or(0, |c| c.size);
+        out[0] += 1;
+        out[1] += bytes;
+        if demotable(&s, idle_ms) {
+            out[2] += 1;
+            out[3] += bytes;
+        }
+        after_look(s);
+    }
+    out
+}
+
+/// Lets go of title buffers' copies whose card side nothing asked for in
+/// `idle_ms` ([`demotable`]), the longest idle first, until `want` bytes
+/// of card sides went (`LARP_VRAM_RELIEF`, `crate::relief`): the next ask
+/// makes the copy again ([`lookup`]), from title memory, and while the card
+/// is past 80 % of its budget (`crate::cardmem::may_place`) it is made in
+/// the PC's memory, which the card reads over the bus. A copy goes only
+/// when its table holds it alone (no list, no pass, no numbering keeps it)
+/// and no descriptor slot keeps its buffer, checked under the table's write
+/// lock, as [`let_go_idle`] lets windows go; staged views of it are made
+/// again ([`crate::descriptor::stage::changed`]) and the copy is retired
+/// behind the submissions in the air.
+///
+/// What it risks: a shader write to the copy outside the ranges its lists
+/// declared is in the card side alone and is lost (the module comment: it
+/// went back to the title only when a declared range next held its piece).
+///
+/// Returns the copies let go and their card sides' bytes.
+pub(crate) fn demote_cold(want: u64, idle_ms: u64) -> [u64; 2] {
+    let carded: Vec<Arc<Shadow>> =
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    let mut cold: Vec<(u64, u64, u64, u64)> = Vec::new();
+    for s in carded {
+        if demotable(&s, idle_ms) {
+            cold.push((s.used.load(Ordering::Relaxed), s.start, s.id, s.card.as_ref().map_or(0, |c| c.size)));
+        }
+        after_look(s);
+    }
+    if cold.is_empty() {
+        return [0, 0];
+    }
+    // The longest idle first (the moment's frame count is its high word).
+    cold.sort_unstable_by_key(|c| c.0);
+    let mut gone = Vec::new();
+    let mut bytes = 0u64;
+    {
+        let mut map = buffers_mut();
+        for &(_, start, id, size) in &cold {
+            if bytes >= want {
+                break;
+            }
+            let keys: Vec<(u64, usize)> = map.range((start, 0)..=(start, usize::MAX)).map(|(k, _)| *k).collect();
+            for key in keys {
+                let Some(entry) = map.get_mut(&key) else { continue };
+                let fits = entry.shadow.as_ref().is_some_and(|s| {
+                    s.id == id
+                        && entry.object.is_none()
+                        && !entry.taken
+                        && Arc::strong_count(s) == 1
+                        && crate::host::references(&s.buffer) == 1
+                        && demotable(s, idle_ms)
+                });
+                if !fits {
+                    continue;
+                }
+                let Some(old) = entry.shadow.take() else { continue };
+                crate::descriptor::stage::changed(key.0, entry.end);
+                bytes += size;
+                gone.push(old);
+                break;
+            }
+        }
+    }
+    let n = gone.len() as u64;
+    if n > 0 {
+        crate::host::trail(|| format!("relief: {n} copies of title buffers let go from the card ({} KiB)", bytes >> 10));
+    }
+    for old in gone {
+        crate::host::retire(old);
+    }
+    DEMOTED[0].fetch_add(n, Ordering::Relaxed);
+    DEMOTED[1].fetch_add(bytes, Ordering::Relaxed);
+    [n, bytes]
+}
+
+/// Copies [`demote_cold`] let go since the start, and their card sides'
+/// bytes.
+pub(crate) static DEMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
 /// address), its bytes, the holders of the `Arc` and the references on its
 /// host buffer, each copy once: how many there are and their bytes; those
