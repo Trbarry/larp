@@ -155,6 +155,8 @@ static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Why Streamline is not in, for the menu's status.
 static WHY_NOT: OnceLock<String> = OnceLock::new();
+/// The card Streamline's support was checked on ([`default_adapter`]).
+static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 
 struct Proxies {
     _device: ID3D12Device,
@@ -318,6 +320,9 @@ fn load_and_init() -> Result<(), String> {
     }
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
+    if let Some(luid) = luid {
+        let _ = CHECKED_ON.set(luid);
+    }
     let supported = |feature: u32, name: &str| -> bool {
         let Some(luid) = luid else { return false };
         let info = abi::AdapterInfo {
@@ -372,15 +377,45 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
+/// The card the host device is made on first (`host::create_host_device`,
+/// #852): the first hardware card of DXGI's high-performance order, else
+/// DXGI's first card. On a hybrid laptop DXGI's first card is often the
+/// integrated GPU, which Streamline was asked about before (#617).
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     // SAFETY: plain factory and adapter queries.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
+        let mut listed = Vec::new();
+        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            // As in create_host_device: the order ends at the first error.
+            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                listed.len() as u32,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                listed.push(adapter.GetDesc1().ok());
+            }
+        }
+        let desc = match first_tried(&listed) {
+            // A card without a description is tried there too; it has no
+            // LUID to check here.
+            Some(at) => listed[at]?,
+            None => CreateDXGIFactory1::<IDXGIFactory1>()
+                .ok()?
+                .EnumAdapters1(0)
+                .ok()?
+                .GetDesc1()
+                .ok()?,
+        };
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
     }
+}
+
+/// The place of the first card of `listed` that `create_host_device` tries:
+/// not a software adapter (a card without a description is tried too).
+fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
+    listed.iter().position(|desc| {
+        desc.is_none_or(|desc| desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)
+    })
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -540,6 +575,68 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
     }
 }
 
+/// Why Streamline stays out: the host device was made on another card than
+/// its support was checked on (that card could not make the device the
+/// layer needs, and `create_host_device` went on to the next one).
+fn another_card(
+    checked: Option<windows::Win32::Foundation::LUID>,
+    made: windows::Win32::Foundation::LUID,
+) -> Option<String> {
+    let checked = checked?;
+    (checked != made)
+        .then(|| "the device was made on a different card from the one checked".to_owned())
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::{another_card, first_tried};
+    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
+
+    fn luid(low: u32) -> LUID {
+        LUID {
+            LowPart: low,
+            HighPart: 0,
+        }
+    }
+
+    fn card(low: u32, software: bool) -> DXGI_ADAPTER_DESC1 {
+        DXGI_ADAPTER_DESC1 {
+            AdapterLuid: luid(low),
+            Flags: if software {
+                DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
+            } else {
+                0
+            },
+            ..Default::default()
+        }
+    }
+
+    /// #617: checked on the integrated GPU, device made on the dedicated one.
+    #[test]
+    fn streamline_stays_out_when_the_device_is_on_another_card() {
+        assert_eq!(another_card(Some(luid(1)), luid(1)), None);
+        assert_eq!(another_card(None, luid(1)), None);
+        assert!(
+            another_card(Some(luid(2)), luid(1)).is_some_and(|why| why.contains("different card"))
+        );
+    }
+
+    #[test]
+    fn the_first_hardware_card_of_the_order_is_checked() {
+        let order = [
+            Some(card(9, true)),
+            Some(card(1, false)),
+            Some(card(2, false)),
+        ];
+        assert_eq!(first_tried(&order), Some(1));
+        // A card without a description is tried, as create_host_device does.
+        assert_eq!(first_tried(&[Some(card(9, true)), None]), Some(1));
+        assert_eq!(first_tried(&[Some(card(9, true))]), None);
+        assert_eq!(first_tried(&[]), None);
+    }
+}
+
 /// The host device is made: it is handed to Streamline, and the direct
 /// queue is made through Streamline's device proxy. The native queue behind
 /// that proxy is returned for the host's own submissions (the swap chain is
@@ -547,6 +644,14 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// queue as before.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if !SUPPORTED.load(Acquire) {
+        return None;
+    }
+    // SAFETY: a plain query of the device.
+    let made = unsafe { device.GetAdapterLuid() };
+    if let Some(why) = another_card(CHECKED_ON.get().copied(), made) {
+        SUPPORTED.store(false, Release);
+        tracing::warn!("Streamline frame generation: {why}; larp's own present stays");
+        let _ = WHY_NOT.set(why);
         return None;
     }
     let sl = SL.get()?;
