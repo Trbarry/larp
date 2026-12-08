@@ -570,6 +570,15 @@ pub(crate) enum CopyClass {
 /// How many [`CopyClass`]es there are.
 const COPY_CLASSES: usize = 4;
 
+/// A copy-queue list's counts (as [`COPY_COUNTS`]' first places: copies,
+/// bytes per class) for the bus's line (`crate::bus`).
+fn bus_copies(local: &[u64; 2 * COPY_CLASSES]) {
+    use crate::bus::Src;
+    for (class, src) in [Src::CopyHeap, Src::CopyObject, Src::CopyTaken, Src::CopyPieces].into_iter().enumerate() {
+        crate::bus::up(src, local[2 * class + 1]);
+    }
+}
+
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
 /// card's memory.
@@ -5220,6 +5229,131 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
 }
 
+/// A thing of the line for [`relay_take`]: a flight (`Some`, whether its
+/// landing copies anything back into title memory: pieces of copies in the
+/// card's memory, ranges its shaders wrote, ranges its card copies wrote
+/// from another copy) or something told behind one (`None`).
+fn late_kind(item: &Late) -> Option<bool> {
+    match item {
+        Late::Run(f) => {
+            Some(f.card.as_ref().is_some_and(|c| !c.ranges.is_empty()) || !f.back.is_empty() || !f.closed.is_empty())
+        }
+        Late::Write(..) | Late::Signal(..) => None,
+    }
+}
+
+/// Of the line's first things (`kinds`, [`late_kind`]): the first
+/// segment, what is told behind its flights included (things told with
+/// no flight before them, then flights up to the first thing told, then
+/// the things told up to the next flight), its length and whether any of
+/// its flights copies anything back.
+fn first_segment(kinds: impl Iterator<Item = Option<bool>>) -> (usize, bool) {
+    let (mut len, mut heavy, mut flown, mut telling) = (0, false, false, false);
+    for kind in kinds {
+        match kind {
+            Some(_) if telling => break,
+            Some(copies_back) => {
+                flown = true;
+                heavy |= copies_back;
+            }
+            None if flown => telling = true,
+            None => {}
+        }
+        len += 1;
+    }
+    (len, heavy)
+}
+
+/// Since the last bus line (`crate::bus`): landings that told a segment
+/// ahead of later flights' copy-backs ([`relay_take`]); landings whose
+/// first segment's tells waited behind a later segment's copy-back (that
+/// `LARP_RELAY_TELL_SPLIT` would have split).
+pub(crate) static RELAY_TELLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How many of the `n` landable things at the line's front (`kinds`,
+/// [`late_kind`]) the relay lands now. All of them, as before, unless the
+/// first segment ([`first_segment`]) is shorter and copies nothing back
+/// (`LARP_RELAY_EARLY_TELL`, on unless 0), or the split is asked for every
+/// segment (`LARP_RELAY_TELL_SPLIT`, off unless set): then that segment
+/// alone, and the rest at the relay's next turn, at once.
+///
+/// Why the order holds: landing any prefix of the landable things is what
+/// the relay does whenever it wakes with only that prefix run by the card
+/// (`landable`); everything a landing does (copy-backs, releases, read-backs,
+/// writes and signals, in the line's order) is done for that prefix before
+/// anything after it, and the next turn lands the rest the same way. So the
+/// title is never told of a flight before its bytes are in title memory,
+/// never of a later flight before an earlier one, and a flight that copies
+/// nothing back has nothing to wait for but the flights before it, already
+/// landed. What it changes: a fence value or a bottom-of-pipe write behind
+/// such a flight no longer waits for the copy-backs of flights the card
+/// ran after it.
+fn relay_take(kinds: impl Iterator<Item = Option<bool>>, n: usize) -> usize {
+    let (early, split) = (crate::perf_flags::opt_relay_early_tell(), crate::perf_flags::opt_relay_tell_split());
+    if !early && !split {
+        return n;
+    }
+    let (len, heavy) = first_segment(kinds);
+    let take = segment_take(len, heavy, n, early, split);
+    if take < n {
+        RELAY_TELLS[0].fetch_add(1, Ordering::Relaxed);
+    } else if len < n && heavy {
+        RELAY_TELLS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    take
+}
+
+/// [`relay_take`]'s choice: the first segment's `len` (with `heavy`, it
+/// copies back) of `n` landable things.
+fn segment_take(len: usize, heavy: bool, n: usize, early: bool, split: bool) -> usize {
+    if len > 0 && len < n && ((early && !heavy) || split) { len } else { n }
+}
+
+#[cfg(test)]
+mod relay_take_tests {
+    use super::{first_segment, segment_take};
+
+    // F: a flight that copies nothing back, H: one that does, t: told.
+    fn kinds(s: &str) -> Vec<Option<bool>> {
+        s.chars()
+            .map(|c| match c {
+                'F' => Some(false),
+                'H' => Some(true),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn segment(s: &str) -> (usize, bool) {
+        first_segment(kinds(s).into_iter())
+    }
+
+    #[test]
+    fn the_first_segment_ends_where_a_flight_follows_what_was_told() {
+        assert_eq!(segment("FttH"), (3, false));
+        assert_eq!(segment("FHtF"), (3, true));
+        assert_eq!(segment("tFtH"), (3, false));
+        assert_eq!(segment("FFF"), (3, false));
+        assert_eq!(segment("Ht"), (2, true));
+        assert_eq!(segment("tt"), (2, false));
+        assert_eq!(segment(""), (0, false));
+    }
+
+    #[test]
+    fn a_segment_is_landed_alone_only_where_it_copies_nothing_back_or_the_split_is_asked() {
+        // F t | H t: the first told at once.
+        assert_eq!(segment_take(2, false, 4, true, false), 2);
+        // Off: everything, as before.
+        assert_eq!(segment_take(2, false, 4, false, false), 4);
+        // H t | F t: batched unless split.
+        assert_eq!(segment_take(2, true, 4, true, false), 4);
+        assert_eq!(segment_take(2, true, 4, true, true), 2);
+        // One segment: all of it.
+        assert_eq!(segment_take(4, false, 4, true, true), 4);
+        assert_eq!(segment_take(0, false, 4, true, true), 4);
+    }
+}
+
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -7186,6 +7320,10 @@ fn relay_worker() {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
+                // What follows a flight that leaves nothing to copy back is
+                // told without waiting for later flights' copy-backs
+                // ([`relay_take`]).
+                let n = relay_take(line.line[..n].iter().map(late_kind), n);
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -8563,6 +8701,7 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies as u64, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(total_bytes, Ordering::Relaxed);
+        crate::bus::up(crate::bus::Src::HeapScatter, total_bytes);
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if total_ms >= 5.0 {
             let runs_ms = t1.duration_since(t0).as_secs_f64() * 1000.0;
@@ -8647,6 +8786,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                bus_copies(&local);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8678,6 +8818,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            bus_copies(&local);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8732,6 +8873,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::bus::copy_wait();
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -8866,6 +9008,7 @@ impl Host {
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
+                            crate::bus::up(crate::bus::Src::TextureEvents, crate::bus::footprint_bytes(&footprint));
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8991,6 +9134,7 @@ impl Host {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
                             for &(subresource, footprint) in copies {
+                                crate::bus::up(crate::bus::Src::MipUploads, crate::bus::footprint_bytes(&footprint));
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -9134,6 +9278,7 @@ impl Host {
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
+                        crate::bus::up(crate::bus::Src::ObjectTextures, crate::bus::footprint_bytes(&footprint));
                         let to = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&u.host.texture),
                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -9216,8 +9361,10 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+                let (us, ours) = (since.elapsed().as_micros() as u64, worked().saturating_sub(worked_then));
+                CARD_CLOCK_US[0].fetch_add(us, Ordering::Relaxed);
+                CARD_CLOCK_US[1].fetch_add(ours, Ordering::Relaxed);
+                crate::bus::idle(now_us(), us, ours);
             }
             clock_both(&mut state);
         }
@@ -9518,6 +9665,7 @@ impl Host {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                            crate::bus::up(crate::bus::Src::CardCopies, (b - a) as u64);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
@@ -10051,6 +10199,7 @@ impl Host {
             use crate::shadow::CARD_STATS;
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
+            crate::bus::up(crate::bus::Src::DownFetched, total);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
@@ -10220,6 +10369,7 @@ impl Host {
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
         INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        crate::bus::up(crate::bus::Src::DownInflight, bytes);
         // The next merge is of a later plan, or a fetch the old way sent now.
         if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
@@ -10297,6 +10447,7 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         let mut last = 0;
+        let mut told = false;
         let mut landed = Vec::new();
         for item in items {
             match item {
@@ -10313,9 +10464,18 @@ impl Host {
                     }
                     landed.push((flight.lists, flight.order));
                 }
-                Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Write(at, what, bytes, _) => {
+                    what.write(at as *mut u8, bytes);
+                    told = true;
+                }
+                Late::Signal(fence, value) => {
+                    crate::fence::set(fence as crate::object::This, value);
+                    told = true;
+                }
             }
+        }
+        if told {
+            crate::bus::told();
         }
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
@@ -10469,6 +10629,7 @@ impl Host {
                 use crate::shadow::CARD_STATS;
                 CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
+                crate::bus::up(crate::bus::Src::DownFetched, total);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -15383,6 +15544,7 @@ impl Meter {
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
+            crate::bus::line(line_frames);
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(line_frames);

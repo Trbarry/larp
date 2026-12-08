@@ -287,6 +287,35 @@ pub(crate) fn opt_coalesce_sends() -> bool {
     )
 }
 
+/// perso 2026-12-07: the relay (`crate::host` `relay_take`) lands the
+/// first segment of what the card has run (flights, then the fence values
+/// and bottom-of-pipe writes behind them) on its own when its flights copy
+/// nothing back, so the title is told without waiting for the copy-backs
+/// of flights the card ran after them.
+#[inline]
+pub(crate) fn opt_relay_early_tell() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_RELAY_EARLY_TELL",
+        "relay: fences and writes behind flights with nothing to copy back told before later flights' copy-backs",
+    )
+}
+
+/// perso 2026-12-07: the relay lands every segment on its own, copy-backs
+/// included (`crate::host` `relay_take`): what is told behind a flight
+/// never waits for a later flight's copy-back, at the cost of comparing
+/// twice ranges two segments' flights both declared. Off unless set.
+#[inline]
+pub(crate) fn opt_relay_tell_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(
+        &ON,
+        "LARP_RELAY_TELL_SPLIT",
+        "relay: every segment of the line landed on its own, copy-backs included",
+    )
+}
+
 /// Opt-in (`LARP_DEFER_RECORD`; port of upstream PR #2766): the title's
 /// commands go through a queue on their list (`crate::list::with_state`)
 /// before they reach the host list. `1`/`on`: the queue runs at once, on

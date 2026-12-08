@@ -24,6 +24,7 @@ pub mod anisotropy;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod bus;
 mod byteviews;
 mod pix;
 mod made;
