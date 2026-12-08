@@ -933,11 +933,80 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum B8f3f797ReplacePolicy {
+    Use,
+    SkipUnverifiedHost,
+    SkipByOverride,
+}
+
+/// Selects whether the `b8f3f7979d6bbc50` compute replacement is applied.
+/// - Default policy gates this replacement to discrete NVIDIA Wave32 hosts
+///   (`is_discrete_nvidia && host_uses_wave32`, including native Windows and
+///   Linux/Proton) so AMD Wave64, Intel, and other wave-size implementations
+///   fall back to the translator until hardware runtime checks pass. Note that
+///   runtime validation evidence so far is Linux (Proton / vkd3d-proton) on
+///   RTX 5090 only; native Windows and non-Blackwell NVIDIA GPUs have not yet
+///   been runtime-tested.
+/// - `LARP_B8F3F797_REPLACE`: `1`/`on`/`force`/`true` opts in on any host (for
+///   hardware validation on AMD Wave64 or other wave sizes);
+///   `0`/`off`/`skip`/`false` disables the replacement everywhere and falls back
+///   to the translator (not the previous `main` replacement).
+/// - Temporary gate: remove the host check and env override once hardware validation
+///   passes on AMD Wave64 and at least one additional wave-size implementation.
+fn b8f3f797_replace_policy(
+    hash: &str,
+    stage: &str,
+    env_override: Option<&str>,
+    is_discrete_nvidia: bool,
+    host_uses_wave32: bool,
+) -> B8f3f797ReplacePolicy {
+    if stage != "compute" || hash != "b8f3f7979d6bbc50" {
+        return B8f3f797ReplacePolicy::Use;
+    }
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "force" | "true") => return B8f3f797ReplacePolicy::Use,
+        Some("0" | "off" | "skip" | "false") => return B8f3f797ReplacePolicy::SkipByOverride,
+        _ => {}
+    }
+    if is_discrete_nvidia && host_uses_wave32 {
+        B8f3f797ReplacePolicy::Use
+    } else {
+        B8f3f797ReplacePolicy::SkipUnverifiedHost
+    }
+}
+
+/// Whether `hash` is in `list`: hashes separated by commas, semicolons or
+/// spaces, case ignored ([`skipped`]).
+fn listed(list: &str, hash: &str) -> bool {
+    list.split([',', ';', ' ', '\t']).any(|h| !h.is_empty() && h.trim().eq_ignore_ascii_case(hash))
+}
+
+/// `LARP_SHADER_REPLACE_SKIP=<hash>[,<hash>...]`: the replacements of those
+/// programs are not used (the translation runs), to rule one out without
+/// removing its file or turning every replacement off.
+fn skipped(hash: &str) -> bool {
+    static LIST: OnceLock<Option<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = std::env::var("LARP_SHADER_REPLACE_SKIP").ok().filter(|v| !v.trim().is_empty());
+        if let Some(list) = &list {
+            tracing::info!(list = %list.trim(), "shader replacements: skipped by LARP_SHADER_REPLACE_SKIP");
+        }
+        list
+    })
+    .as_deref()
+    .is_some_and(|list| listed(list, hash))
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    if skipped(hash) {
+        tracing::info!(hash, stage, "shader replacement skipped (LARP_SHADER_REPLACE_SKIP)");
+        return None;
+    }
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -984,6 +1053,26 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     );
                 }
                 o3_variant?
+            }
+        }
+    } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
+        let env_b8 = std::env::var("LARP_B8F3F797_REPLACE").ok();
+        let discrete_nv = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {
+            B8f3f797ReplacePolicy::Use => o3_variant?,
+            B8f3f797ReplacePolicy::SkipByOverride => {
+                tracing::info!(hash, "shader replacement skipped (LARP_B8F3F797_REPLACE=0)");
+                return None;
+            }
+            B8f3f797ReplacePolicy::SkipUnverifiedHost => {
+                tracing::info!(
+                    hash,
+                    discrete_nv,
+                    wave32,
+                    "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
+                );
+                return None;
             }
         }
     } else {
@@ -1226,7 +1315,18 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, listed, nvidia_shadow_policy};
+
+    #[test]
+    fn the_skip_list_names_hashes_by_any_separator_case_ignored() {
+        let list = "1cd9bc634417a981, 78A7A69C077ECFDC;b1317a69b11072be  b8f3f7979d6bbc50";
+        for hash in ["1cd9bc634417a981", "78a7a69c077ecfdc", "b1317a69b11072be", "b8f3f7979d6bbc50"] {
+            assert!(listed(list, hash), "{hash}");
+        }
+        assert!(!listed(list, "191ecaed66eea3b1"));
+        assert!(!listed("", "1cd9bc634417a981"));
+        assert!(!listed(",, ;", ""));
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
@@ -1308,6 +1408,31 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default() {
+        const H: &str = "b8f3f7979d6bbc50";
+        // Default: enabled only on verified Wave32 discrete NVIDIA hosts.
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, true), B8f3f797ReplacePolicy::Use);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, true), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+
+        // Explicit opt-in for AMD Wave64 / other wave-size validation runs.
+        for on in ["1", "on", "ON", "force", " true ", " 1 "] {
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, false), B8f3f797ReplacePolicy::Use);
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, true), B8f3f797ReplacePolicy::Use);
+        }
+
+        // Explicit opt-out on verified NVIDIA Wave32 hosts (for A/B testing).
+        for off in ["0", "off", "OFF", "skip", " false ", " 0 "] {
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(off), true, true), B8f3f797ReplacePolicy::SkipByOverride);
+        }
+
+        // Non-matching shaders and stages are unaffected.
+        assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
+        assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
     }
 }
 
