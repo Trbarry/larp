@@ -962,6 +962,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::kept as pipelines_kept;
 mod manifest;
 pub(crate) mod samplers;
 
