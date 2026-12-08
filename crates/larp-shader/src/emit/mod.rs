@@ -225,10 +225,12 @@ pub fn native_f16_rne() -> bool {
 ///   four dwords (port of #2691).
 ///   65536 a table's raw views take their alignment shift from bits 29..=30
 ///   of the table word the host packs, not from `t<SLOT_SHIFTS>` (port of #2692).
-///   Every default pass but one: `0x1fc7f` without that bit (`0x1f87f` without
-///   1024, `0x1f47f` without 2048, `0x1ec7f` without 4096, `0x1dc7f` without
-///   8192, `0x1bc7f` without 16384, `0x17c7f` without 32768, `0xfc7f` without
-///   65536).
+///   131072 a table's descriptor at a static aligned offset read from a base
+///   made once in the entry block (port of #2805).
+///   Every default pass but one: `0x3fc7f` without that bit (`0x3f87f` without
+///   1024, `0x3f47f` without 2048, `0x3ec7f` without 4096, `0x3dc7f` without
+///   8192, `0x3bc7f` without 16384, `0x37c7f` without 32768, `0x2fc7f` without
+///   65536, `0x1fc7f` without 131072).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
