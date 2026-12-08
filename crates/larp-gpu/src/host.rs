@@ -3236,6 +3236,15 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        // NVIDIA's graphics stages read user data at rows the driver cannot
+        // know (`larp_shader::emit::USER_ZERO`, #2811), whichever way the
+        // device was chosen.
+        if nvidia {
+            tracing::info!(
+                on = larp_shader::emit::user_zero_switch(),
+                "perf: user-data rows past NVIDIA's stale root constants (LARP_NV_USER_ZERO)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
