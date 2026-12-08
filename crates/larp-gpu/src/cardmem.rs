@@ -149,6 +149,53 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// The card's room under the target at the last look, with the count of
+/// looks it is from, in one word ([`room`]): the count in the high 32 bits,
+/// the room in the low 32 in [`ROOM_UNIT`]s, [`NO_FIGURES`] where the system
+/// reports none. One word, so a reader never pairs one look's count with
+/// another look's room: two words, however ordered, let a reader take the
+/// count of one look and the room of the next. Before a look: count 0, no
+/// figures.
+static ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+/// The room's unit in [`ROOM_LOOK`]: the pager's own (it counts its use in
+/// 64 KiB). A room is rounded down to it, never up past what the look gave.
+const ROOM_UNIT: u64 = 64 << 10;
+const NO_FIGURES: u32 = u32::MAX;
+
+/// A look that gave `room` (`None`: no figures), published in `word` in one
+/// store with the next count of looks (wrapping at 32 bits; a count is only
+/// compared with another for change).
+fn publish_room(word: &AtomicU64, room: Option<u64>) {
+    let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+    });
+}
+
+/// The count of looks and the room (`None`: no figures) in `word`, both of
+/// one look ([`publish_room`]).
+fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
+    let w = word.load(std::sync::atomic::Ordering::Acquire);
+    let units = w as u32;
+    (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
+}
+
+/// The card's room under the target as of the last look ([`ROOM_LOOK`]),
+/// `None` where the system reports no figures, with the count of looks it
+/// is from: without a look, for a caller under a lock of the title's, which
+/// a look (this module's lock, the system's figures, the heaps' count)
+/// must not be taken under (`crate::pager`'s loan). The room is the card's
+/// free memory under the target past everything on it now, whoever's.
+pub(crate) fn room() -> (u64, Option<u64>) {
+    read_room(&ROOM_LOOK)
+}
+
+/// A look at the card that gave `room` (`None`: no figures), for tests.
+#[cfg(test)]
+pub(crate) fn set_room(room: Option<u64>) {
+    publish_room(&ROOM_LOOK, room);
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -171,6 +218,7 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -438,4 +486,74 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_look_is_read_with_its_own_room() {
+        let word = AtomicU64::new(NO_FIGURES as u64);
+        assert_eq!(read_room(&word), (0, None));
+        publish_room(&word, Some(300 << 20));
+        assert_eq!(read_room(&word), (1, Some(300 << 20)));
+        // Rounded down to the pager's 64 KiB, never up past what was seen.
+        publish_room(&word, Some((1 << 20) + 1));
+        assert_eq!(read_room(&word), (2, Some(1 << 20)));
+        publish_room(&word, None);
+        assert_eq!(read_room(&word), (3, None));
+        // More room than the word holds: the most it holds, still a room.
+        publish_room(&word, Some(u64::MAX));
+        assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
+        // The count wraps at 32 bits.
+        word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
+        publish_room(&word, Some(ROOM_UNIT));
+        assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    /// The room of the look with `count`, for the race test: a function of
+    /// the count, so a read that pairs one look's count with another's room
+    /// shows.
+    fn room_of(count: u64) -> u64 {
+        (count % 4093 + 1) * ROOM_UNIT
+    }
+
+    /// Review on #2203: a reader must never take one look's count with
+    /// another look's room. A writer publishes looks whose room is a
+    /// function of their count while readers on other threads check every
+    /// read against it; one word leaves no state between a look's room and
+    /// its count for a reader to fall into.
+    #[test]
+    fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
+        static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let (mut reads, mut last) = (0u64, 0u64);
+                    while !DONE.load(Relaxed) {
+                        let (count, room) = read_room(&WORD);
+                        if count == 0 {
+                            assert_eq!(room, None, "before the first look");
+                        } else {
+                            assert_eq!(room, Some(room_of(count)), "look {count} read with another look's room");
+                        }
+                        assert!(count >= last, "a look read before one already read");
+                        last = count;
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        for count in 1..=200_000 {
+            publish_room(&WORD, Some(room_of(count)));
+        }
+        DONE.store(true, Relaxed);
+        let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
+        assert!(reads > 0);
+        assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+    }
 }
