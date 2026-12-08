@@ -1640,8 +1640,10 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.DynamicResolution", 0);
     crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
+    let stage = crate::hostmem::stage("DLSS frame generation feature");
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
+    drop(stage);
     crate::mfg::try_unlock_loaded_providers();
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.

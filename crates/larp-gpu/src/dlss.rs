@@ -968,6 +968,7 @@ pub fn prepare() -> Result<String, String> {
     let data = wide(&std::env::temp_dir().to_string_lossy());
     // A project identifier of ours (GUID form), engine "custom".
     const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
+    let stage = crate::hostmem::stage("NGX (DLSS) set-up");
     // SAFETY: the export, with terminated strings, the live host device and
     // an information block that outlives the call.
     let result = unsafe {
@@ -981,6 +982,7 @@ pub fn prepare() -> Result<String, String> {
             info,
         )
     };
+    drop(stage);
     if !succeeded(result) {
         return Err(format!(
             "NGX init refused ({}; core {core})",
@@ -1473,8 +1475,10 @@ fn make_feature(
         }
     };
     memory("right before the DLSS feature is made");
+    let stage = crate::hostmem::stage("DLSS super resolution feature");
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    drop(stage);
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.

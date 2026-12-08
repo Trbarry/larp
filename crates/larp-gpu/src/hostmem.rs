@@ -387,13 +387,14 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    let start = *START.get_or_init(Instant::now);
+    let now = start.elapsed().as_millis() as u64;
+    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
+    off_pool_line(groups, now);
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
-    let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
@@ -488,4 +489,135 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     } else {
         tracing::debug!("{msg}");
     }
+}
+
+/// The memory no pool names, measured around the steps that make it
+/// ([`stage`]): what the system counts of the card's own memory in use less
+/// what the layer's pools and heaps hold there ([`Account::total`]), before
+/// and after the step. Steps on other threads at the same time land in it
+/// too (pipelines made, a texture streamed): the figure is the step's at
+/// the start, where little else runs, and an upper bound later.
+pub(crate) struct Stage {
+    what: &'static str,
+    before: Option<i64>,
+}
+
+/// The memory no pool names, in bytes (may be negative: the system's count
+/// lags a release).
+fn off_pool_bytes() -> Option<i64> {
+    let [own, _] = crate::host::host_if_initialized()?.video_memory_groups()?;
+    Some(own[1] as i64 - now().total(Place::Card) as i64)
+}
+
+/// Starts the measure of `what` ([`Stage`]); it ends with the guard.
+pub(crate) fn stage(what: &'static str) -> Stage {
+    Stage { what, before: off_pool_bytes() }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let (Some(before), Some(after)) = (self.before, off_pool_bytes()) else { return };
+        staged(self.what, after - before);
+    }
+}
+
+/// The device was made (with its queues and fences), on `adapter`: what
+/// the system counts in use then is the device's (before it, the process
+/// has none of the card).
+pub(crate) fn device_made(adapter: Option<&windows::Win32::Graphics::Dxgi::IDXGIAdapter3>) {
+    use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
+    let Some(adapter) = adapter else { return };
+    let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: a plain query that fills our structure.
+    if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) }.is_ok() {
+        staged("device and queues", own.CurrentUsage as i64);
+    }
+}
+
+/// Measured steps: name, bytes in all, times measured.
+static STAGES: std::sync::Mutex<Vec<(&'static str, i64, u32)>> = std::sync::Mutex::new(Vec::new());
+/// A step was measured since the off-pool line was last written.
+static STAGED: AtomicBool = AtomicBool::new(false);
+
+fn staged(what: &'static str, bytes: i64) {
+    tracing::debug!(step = what, mb = bytes / (1 << 20), "memory no pool names: a step measured");
+    let mut stages = STAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match stages.iter_mut().find(|s| s.0 == what) {
+        Some(s) => (s.1, s.2) = (s.1 + bytes, s.2 + 1),
+        None => stages.push((what, bytes, 1)),
+    }
+    STAGED.store(true, Ordering::Relaxed);
+}
+
+/// What the off-pool line last said: when (ms from [`START`]), the memory
+/// no pool names then, and the pipelines asked for the first time then
+/// (graphics + compute).
+static OFF_WRITTEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static OFF_ONCE: AtomicBool = AtomicBool::new(false);
+/// At most one off-pool line in this long; and only when the memory no
+/// pool names moved by [`OFF_MOVED`] or a step was measured.
+const OFF_EVERY: Duration = Duration::from_secs(60);
+const OFF_MOVED: i64 = 16 << 20;
+/// A pipeline's room in the driver's shader heap at its first draw, as the
+/// probe measured it (`crate::pipeline::pipelines_first_asked`): for the
+/// line's estimate only.
+const PIPELINE_BYTES: u64 = 40 << 10;
+
+/// Once a second: the off-pool line (INFO, at most once a minute, when
+/// something moved): the memory no pool names, by the steps measured at
+/// their making, and its growth since the last line beside the pipelines
+/// asked for the first time in that while (each takes room in the driver's
+/// shader heap at its first use).
+fn off_pool_line(groups: Option<[[u64; 4]; 2]>, now_ms: u64) {
+    let Some([own, _]) = groups else { return };
+    let off = own[1] as i64 - now().total(Place::Card) as i64;
+    let (graphics, compute) = crate::pipeline::pipelines_first_asked();
+    let asked = graphics + compute;
+    let first = !OFF_ONCE.load(Ordering::Relaxed);
+    let last_off = OFF_WRITTEN[1].load(Ordering::Relaxed) as i64;
+    let staged = STAGED.load(Ordering::Relaxed);
+    if !first && now_ms < OFF_WRITTEN[0].load(Ordering::Relaxed) + OFF_EVERY.as_millis() as u64 {
+        return;
+    }
+    if !first && !staged && (off - last_off).abs() < OFF_MOVED {
+        return;
+    }
+    STAGED.store(false, Ordering::Relaxed);
+    OFF_ONCE.store(true, Ordering::Relaxed);
+    let last_asked = OFF_WRITTEN[2].swap(asked, Ordering::Relaxed);
+    OFF_WRITTEN[0].store(now_ms, Ordering::Relaxed);
+    OFF_WRITTEN[1].store(off as u64, Ordering::Relaxed);
+    let mb = |b: i64| b / (1 << 20);
+    let stages = STAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let measured: i64 = stages.iter().map(|s| s.1).sum();
+    let steps = stages
+        .iter()
+        .map(|&(what, bytes, n)| if n > 1 { format!("{what} {} ({n} times)", mb(bytes)) } else { format!("{what} {}", mb(bytes)) })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shader_heap = (asked * PIPELINE_BYTES) as i64;
+    let grown = off - last_off;
+    let new_asks = asked.saturating_sub(last_asked);
+    tracing::info!(
+        "mémoire hors pool (memory on the card no pool of the layer's names), MB: {} in all; measured at the steps that \
+         make it: {}{}; pipelines asked for by a first draw or dispatch this run: {graphics} graphics, {compute} compute \
+         (made and kept: {} for draws, {} compute, whose making took no room on the card in a probe; each takes room \
+         in the driver's shader heap at its first use, about 40 KB in that probe, kept after its release): about {} \
+         if so; the rest, not explained by these (DLSS's working memory as it grows, the \
+         driver's own, the system's count lagging): {}; since the last line: {:+} MB with {new_asks} pipelines asked \
+         for the first time{}",
+        mb(off),
+        if steps.is_empty() { "none yet".to_owned() } else { steps },
+        if stages.is_empty() { String::new() } else { format!(" (in all {})", mb(measured)) },
+        crate::pipeline::pipelines_kept().0,
+        crate::pipeline::pipelines_kept().1,
+        mb(shader_heap),
+        mb(off - measured - shader_heap),
+        if first { 0 } else { mb(grown) },
+        if !first && new_asks > 0 && grown > 0 {
+            format!(", {} KB a pipeline if they were all of it", grown / 1024 / new_asks as i64)
+        } else {
+            String::new()
+        },
+    );
 }
