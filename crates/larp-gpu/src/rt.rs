@@ -242,11 +242,20 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let (counts, data) = match counts_heap(cfg!(feature = "diagnostics"), counts_in_card()) {
+        // Zeroed at creation (a committed buffer made without
+        // `CREATE_NOT_ZEROED`); nothing on the CPU reads it.
+        CountsHeap::Card => (host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?, std::ptr::null_mut()),
+        CountsHeap::Shared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            (counts, data)
+        }
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = data;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -310,6 +319,33 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+/// Bytes of the counts buffer.
+const COUNTS_BYTES: u64 = COUNTS_DWORDS as u64 * 4;
+
+/// Where the counts buffer lies ([`counts_heap`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    /// Card memory (`DEFAULT`): bound only as the root UAV `u252`.
+    Card,
+    /// CPU-visible system memory (`CUSTOM`, write-back, L0), mapped for the report.
+    Shared,
+}
+
+/// The counts buffer's heap (upstream #2335). The replacement passes that read positions
+/// (six full-screen ray-tracing passes, `shaders/replace/README.md`, "Ray tracing") and
+/// [`INSTANCES`] `InterlockedAdd` on it every frame; in system memory each atomic crosses
+/// PCIe (6d7fe7745ab9c6d8: 4.15 to 0.19 ms on a 5070 Ti, 9.79 to 0.33 ms on a 5080 Laptop).
+/// Only a diagnostics build reads it on the CPU (the report, the samples), so it stays
+/// shared there; elsewhere it goes to the card unless `LARP_RT_COUNTS_VRAM=0`.
+fn counts_heap(diagnostics: bool, in_card: bool) -> CountsHeap {
+    if !diagnostics && in_card { CountsHeap::Card } else { CountsHeap::Shared }
+}
+
+/// `LARP_RT_COUNTS_VRAM` (on unless `0`/`off`): [`counts_heap`].
+fn counts_in_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_RT_COUNTS_VRAM", "ray-tracing counts buffer in card memory")
+}
 
 // ---- the pool ----
 
@@ -4074,13 +4110,24 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
+///
+/// Uses `RWStructuredBuffer<uint>` (like `indirect.rs` and `host.rs`) instead of
+/// `RWByteAddressBuffer::Load4`: Wine's builtin `d3dcompiler_47` (vkd3d-shader) does not
+/// implement `Load4` on `RWByteAddressBuffer`, which otherwise fails compilation and disables
+/// host ray tracing on Linux/Proton unless native Microsoft `d3dcompiler_47.dll` is installed.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWStructuredBuffer<uint> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    uint s = source >> 2;
+    uint d = dest >> 2;
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        uint off = 4u * q;
+        pool[d + off]      = pool[s + off];
+        pool[d + off + 1u] = pool[s + off + 1u];
+        pool[d + off + 2u] = pool[s + off + 2u];
+        pool[d + off + 3u] = pool[s + off + 3u];
     }
 }
 ";
@@ -5189,5 +5236,58 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn copy_shader_uses_structured_uav_and_compiles() {
+        use super::{COPY, D3DCompile, ID3DBlob, PCSTR, s};
+
+        assert!(COPY.contains("RWStructuredBuffer<uint>"));
+        assert!(!COPY.contains("RWByteAddressBuffer"));
+        assert!(!COPY.contains(".Load4("));
+
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                COPY.as_ptr().cast(),
+                COPY.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "COPY shader failed to compile: {res:?}");
+        let blob = code.expect("compiled DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+}
+
+#[cfg(test)]
+mod counts_heap_tests {
+    use super::{COUNT_DWORDS, COUNTS_BYTES, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT, counts_heap};
+
+    #[test]
+    fn counts_go_to_the_card_only_outside_diagnostics_and_when_asked() {
+        assert_eq!(counts_heap(false, true), CountsHeap::Card);
+        assert_eq!(counts_heap(false, false), CountsHeap::Shared);
+        // A diagnostics build reads them on the CPU: always shared.
+        assert_eq!(counts_heap(true, true), CountsHeap::Shared);
+        assert_eq!(counts_heap(true, false), CountsHeap::Shared);
+    }
+
+    #[test]
+    fn the_buffer_covers_the_sites_and_the_replacements_counters() {
+        assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
+        assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+        assert_eq!(COUNTS_BYTES, 34000 + u64::from(POSITION_COUNTS) * 4);
     }
 }
