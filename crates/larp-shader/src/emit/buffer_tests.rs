@@ -2293,6 +2293,55 @@ mod gpu {
         }
     }
 
+    /// `v_cvt_f16_f32` with the host's own conversion (`lower::f16_native`, taken where the
+    /// host's probe passed), to nearest even and toward zero (MODE's 16-bit round mode set by
+    /// `s_round_mode`), against the console's rounding on the bits ([`super::super::f16_reference`])
+    /// over the probe's inputs, NaN payloads included; and the reference against the
+    /// conversion on the bits (the form the translation keeps where the probe fails). The
+    /// hardware must match (the RTX 5070 Laptop does; a card whose probe fails fails this
+    /// test too); WARP's conversion rounds toward zero, its mismatches are only counted.
+    #[test]
+    fn native_f16_narrowing_matches_the_console_on_gpu() {
+        use super::super::lower::TEST_HOST_NATIVE_F16;
+        let xs = super::super::f16_probe_inputs();
+        let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        for rtz in [false, true] {
+            let mut body = Vec::new();
+            if rtz {
+                body.push(0xBFA4_000C); // s_round_mode: 16-bit results toward zero
+            }
+            body.extend([vop1(0x001, 0, 128), vop1(0x00a, 0, vgpr(1))]);
+            let shader = {
+                let prev = TEST_HOST_NATIVE_F16.replace(Some(true));
+                let s = build_valu_cs(&body);
+                TEST_HOST_NATIVE_F16.set(prev);
+                s
+            };
+            let words = |sh: &HostShader| sh.dxil.len();
+            let bits = build_valu_cs(&body);
+            assert!(words(&shader) < words(&bits), "rtz {rtz}: the native form is shorter");
+            let (mut wrong, mut warp_wrong) = (0, 0);
+            run_cases(&shader, &cases, |backend, [x, ..], got| {
+                let want = super::super::f16_reference(x, rtz);
+                if got & 0xFFFF != want && backend == "warp" {
+                    warp_wrong += 1;
+                } else if got & 0xFFFF != want {
+                    wrong += 1;
+                    if wrong < 8 {
+                        eprintln!("{backend} (rtz {rtz}): {x:#010x} -> {:#06x}, want {want:#06x}", got & 0xFFFF);
+                    }
+                }
+            });
+            // WARP's conversion rounds toward zero (its probe fails): reported only.
+            eprintln!("rtz {rtz}: WARP off on {warp_wrong} of {}", cases.len());
+            assert_eq!(wrong, 0, "rtz {rtz}: results off");
+            run_cases(&bits, &cases, |backend, [x, ..], got| {
+                let want = super::super::f16_reference(x, rtz);
+                assert_eq!(got & 0xFFFF, want, "{backend} (rtz {rtz}, on the bits): {x:#010x}");
+            });
+        }
+    }
+
     /// `v_cvt_f16_f32` (nearest even, MODE's default) on the host GPU and
     /// WARP against IEEE round-to-nearest-even on the bits: every f16 value,
     /// the halfway points to its neighbours and one f32 ulp either side

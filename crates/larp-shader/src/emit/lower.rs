@@ -2478,6 +2478,179 @@ pub fn host_uses_wave32() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+/// Whether the host GPU's own f32-to-f16 conversion (`fptrunc float to half`) was seen to round
+/// to nearest even, f16 denormals included, by the probe the host runs when it makes its device
+/// (`larp-gpu` `f16probe`, over [`f16_probe_inputs`]); see [`set_host_native_f16`].
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_native_f16`] as if the probe said so.
+    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Says whether the host's `fptrunc` passed the f16 probe (the host's device must also run
+/// native 16-bit operations). `LARP_NATIVE_F16=0` keeps the conversions on the bits whatever
+/// the probe said.
+pub fn set_host_native_f16(passed: bool) {
+    HOST_NATIVE_F16.store(passed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether f32 results narrowed to f16 take the host's conversion ([`f16_native`]): the probe
+/// passed and `LARP_NATIVE_F16` is not `0`. Part of the translation: the shader cache keys on it.
+pub fn host_native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NATIVE_F16.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16").ok().as_deref().map(str::trim), Some("0")));
+    !off && HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `f` (an f32) narrowed to an f16 in the low bits, as `Lower::f16_bits` makes it, with the
+/// host's conversion where [`host_native_f16`]: `fptrunc` rounds to nearest even (f32
+/// denormals, below half the least f16 denormal, give a zero of their sign either way; from
+/// 65520 up, infinity). Toward zero (`rtz`), a conversion that went up in magnitude (its value,
+/// widened back exactly, above |f|) steps one down: the largest half for an overflow, infinity
+/// for infinity. A NaN takes the console's form, its payload's top quieted (the host's may be
+/// another NaN). About 12 operations to nearest, 17 toward zero, against 41 and 25 on the bits.
+pub(super) fn f16_native(s: &mut super::shader::Shader, c: usize, f: V, rtz: bool) -> V {
+    let i32t = s.t.i32;
+    let x = s.m.cast(c, Cast::Bitcast, f, i32t);
+    let (half, i16t) = (s.m.half(), s.m.int(16));
+    let h = s.m.cast(c, Cast::FpTrunc, f, half);
+    let hb = s.m.cast(c, Cast::Bitcast, h, i16t);
+    let hb = s.m.cast(c, Cast::ZExt, hb, i32t);
+    s.flags |= super::shader::flags::NATIVE_16;
+    let m = s.m.i32(0x7FFF_FFFF);
+    let a = s.m.bin(c, Bin::And, x, m);
+    let k16 = s.m.i32(16);
+    let sign = s.m.bin(c, Bin::LShr, x, k16);
+    let m = s.m.i32(0x8000);
+    let sign = s.m.bin(c, Bin::And, sign, m);
+    let m = s.m.i32(0x7FFF);
+    let mut r = s.m.bin(c, Bin::And, hb, m);
+    if rtz {
+        // (widened by `legacyF16ToF32` of the bits: NVIDIA's compiler folds `fpext` of
+        // the `fptrunc` back to the f32)
+        let f32t = s.t.f32;
+        let back = s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[r]);
+        let back = s.m.cast(c, Cast::Bitcast, back, i32t);
+        let m = s.m.i32(0x7FFF_FFFF);
+        let back = s.m.bin(c, Bin::And, back, m);
+        // (magnitudes of floats that are not NaNs order as their bits do)
+        let up = s.m.cmp(c, pred::IUGT, back, a);
+        let up = s.m.cast(c, Cast::ZExt, up, i32t);
+        r = s.m.bin(c, Bin::Sub, r, up);
+    }
+    let inf = s.m.i32(0x7F80_0000);
+    let is_nan = s.m.cmp(c, pred::IUGT, a, inf);
+    let k13 = s.m.i32(13);
+    let payload = s.m.bin(c, Bin::LShr, a, k13);
+    let low10 = s.m.i32(0x3FF);
+    let payload = s.m.bin(c, Bin::And, payload, low10);
+    let quiet = s.m.i32(0x7E00);
+    let nan = s.m.bin(c, Bin::Or, payload, quiet);
+    let r = s.m.select(c, is_nan, nan, r);
+    s.m.bin(c, Bin::Or, r, sign)
+}
+
+/// The probe of the host's f32-to-f16 conversion ([`set_host_native_f16`]): the f32 bits it
+/// converts; each with [`f16_reference`] to nearest even and toward zero.
+pub fn f16_probe_inputs() -> Vec<u32> {
+    let half_value = |h: u32| -> f32 {
+        if h < 0x400 {
+            return h as f32 * 2f32.powi(-24);
+        }
+        (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi((h >> 10) as i32 - 15)
+    };
+    let mut xs = Vec::new();
+    for h in (0u32..0x7C00).step_by(3) {
+        let (lo, hi) = (half_value(h), if h + 1 < 0x7C00 { half_value(h + 1) } else { 65536.0 });
+        let mid = ((f64::from(lo) + f64::from(hi)) / 2.0) as f32;
+        for b in [lo.to_bits(), mid.to_bits()] {
+            for x in [b.wrapping_sub(1), b, b + 1] {
+                xs.extend([x, x | 0x8000_0000]);
+            }
+        }
+    }
+    for x in [
+        0, 1, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001, 0x3380_0000, 0x3880_0000, 0x387F_FFFF,
+        0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x477F_FFFF, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000,
+        0x7F80_0001, 0x7FC0_0000, 0x7FC0_2000, 0x7FFF_FFFF,
+    ] {
+        xs.extend([x, x | 0x8000_0000]);
+    }
+    xs
+}
+
+/// The console's f16 of f32 bits `x` (RDNA2 `v_cvt_f16_f32`): to nearest even or toward zero
+/// (`rtz`); f32 denormals read as zero; a NaN keeps the top of its payload, quieted.
+pub fn f16_reference(x: u32, rtz: bool) -> u32 {
+    let sign = (x >> 16) & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | ((a >> 13) & 0x3FF);
+    }
+    if a == 0x7F80_0000 {
+        return sign | 0x7C00;
+    }
+    if a < 0x0080_0000 {
+        return sign;
+    }
+    let v = f64::from(f32::from_bits(a)) * f64::from(1u32 << 24); // in units of 2^-24
+    let h = if a < 0x3880_0000 {
+        let q = if rtz { v.trunc() } else { v.round_ties_even() };
+        q as u32
+    } else {
+        let (m, e) = (a & 0x007F_FFFF, (a >> 23) - 112);
+        let mut h = (e << 10) | (m >> 13);
+        let rest = m & 0x1FFF;
+        if !rtz && (rest > 0x1000 || (rest == 0x1000 && h & 1 == 1)) {
+            h += 1;
+        }
+        h
+    };
+    let h = if h >= 0x7C00 { if rtz { 0x7BFF } else { 0x7C00 } } else { h };
+    sign | h
+}
+
+/// The register (in [`super::shader::ROOT_CBV_SPACE`]) of the probe's one root view.
+pub const F16_PROBE_UAV: u8 = 0;
+
+/// The probe's compute shader ([`set_host_native_f16`]): 64 threads a group, thread `i` reads
+/// dword `i` of the raw root view `u<F16_PROBE_UAV>` (space [`super::shader::ROOT_CBV_SPACE`])
+/// and writes at dword `count + i` [`f16_native`] of it, to nearest even in the low half and
+/// toward zero in the high half. Dispatch `count.div_ceil(64)` groups over `2 * count` dwords
+/// (`count` a multiple of 64).
+pub fn f16_probe_shader(count: u32) -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let b = s.entry;
+    let i32t = s.t.i32;
+    let k0 = s.m.i32(0);
+    let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+    let h = s.root_uav_handle(F16_PROBE_UAV);
+    let four = s.m.i32(4);
+    let byte = s.m.bin(b, Bin::Mul, tid, four);
+    let (iu, mask, align) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+    let res_ret = s.t.res_ret;
+    let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h, byte, iu, mask, align]);
+    let f = s.m.extract(b, r, 0);
+    let rne = f16_native(&mut s, b, f, false);
+    let rtz = f16_native(&mut s, b, f, true);
+    let k16 = s.m.i32(16);
+    let hi = s.m.bin(b, Bin::Shl, rtz, k16);
+    let out = s.m.bin(b, Bin::Or, rne, hi);
+    let past = s.m.i32(4 * count);
+    let at = s.m.bin(b, Bin::Add, byte, past);
+    let void = s.t.void;
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, iu, out, iu, iu, iu, mask, align]);
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let ops: Vec<&Operand> = match &i.fields {
@@ -5102,6 +5275,9 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if host_native_f16() {
+            return f16_native(&mut self.s, c, f, rtz);
+        }
         if !rtz && super::native_f16_rne() {
             return self.f16_bits_native_rne(f);
         }
