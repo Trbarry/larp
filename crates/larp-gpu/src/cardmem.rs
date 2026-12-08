@@ -533,7 +533,7 @@ mod tests {
             .map(|_| {
                 std::thread::spawn(|| {
                     let (mut reads, mut last) = (0u64, 0u64);
-                    while !DONE.load(Relaxed) {
+                    loop {
                         let (count, room) = read_room(&WORD);
                         if count == 0 {
                             assert_eq!(room, None, "before the first look");
@@ -543,6 +543,11 @@ mod tests {
                         assert!(count >= last, "a look read before one already read");
                         last = count;
                         reads += 1;
+                        // Checked after a read: a reader scheduled only once the
+                        // writer is done (a loaded machine) still reads once.
+                        if DONE.load(Relaxed) {
+                            break;
+                        }
                     }
                     reads
                 })
