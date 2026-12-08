@@ -391,6 +391,9 @@ pub(crate) fn second() {
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     off_pool_line(groups, now);
+    let textures = BYTES[Pool::Textures as usize][Place::Card as usize].load(Ordering::Relaxed)
+        + BYTES[Pool::AliasPool as usize][Place::Card as usize].load(Ordering::Relaxed);
+    crate::resource::inventory_second(textures, now);
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
