@@ -103,6 +103,29 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Detours the title's spatial audio endpoint initializer
+/// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs.
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::debug!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
@@ -2522,6 +2545,28 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
+/// takes out the title's limit on the camera's turn between two frames,
+/// which made the motion vectors of fast turns far too short
+/// (`larp_game::hooks::Hooks::turn_limit`; `LARP_TURN_LIMIT=1` leaves it).
+/// Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
     }
 }
 

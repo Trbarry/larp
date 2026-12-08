@@ -250,7 +250,19 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let release = if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
+            let keep_spare = if !crate::cardmem::low_vram_trim() {
+                true
+            } else if kind == Kind::Card as usize {
+                crate::cardmem::has_card_headroom(HEAP)
+            } else {
+                crate::host::host_ram_ok()
+            };
+            !keep_spare || other_empty()
+        } else {
+            false
+        };
+        if release {
             pool.heaps[heap].take()
         } else {
             None

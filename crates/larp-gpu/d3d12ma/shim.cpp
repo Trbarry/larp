@@ -41,6 +41,7 @@ struct Heaps {
     // Non-RT textures > 16 MiB use committed heaps so freeing returns 100% VRAM immediately.
     D3D12MA::Pool* pools[5];
     UINT64 block;
+    BOOL residency_priority;
 };
 
 
@@ -122,7 +123,11 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its size-segregated pools of heaps.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+// When `residency_priority` is non-zero, the RT/DS pool (`pools[1]`) and oversized RT/DS
+// committed heaps receive `D3D12_RESIDENCY_PRIORITY_HIGH`, while non-RT/DS pools stay at
+// WDDM's default `NORMAL` so streamed textures yield before active targets under VRAM pressure.
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
+                                       BOOL residency_priority, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -131,6 +136,7 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    made.residency_priority = residency_priority;
     const UINT64 tiny_block = block >= (16ULL << 20) ? (block / 4) : block;
     const UINT64 med_block  = block >= (16ULL << 20) ? (block / 2) : block;
     const UINT64 block_sizes[5] = { med_block, block, tiny_block, med_block, block };
@@ -144,7 +150,8 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         // The title's render and depth targets, used every frame: the last
         // the system should move out of the card's memory when over budget
         // (streamed textures stay NORMAL; the alias pool is HIGH already).
-        if (i == 1) pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
+        // `LARP_RESIDENCY_PRIORITY=0` leaves them NORMAL (#3288).
+        if (residency_priority && i == 1) pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -215,6 +222,24 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         own.ExtraHeapFlags = holds(target);
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+        if (SUCCEEDED(hr) && target && heaps->residency_priority) {
+#ifdef __ID3D12Device1_INTERFACE_DEFINED__
+            ID3D12Device1* device1 = nullptr;
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device1)))) {
+                // AllocateMemory with ALLOCATION_FLAG_COMMITTED goes through
+                // AllocatorPimpl::AllocateHeap: a TYPE_HEAP allocation, whose
+                // GetHeap() is its own heap (GetHeap() is null only for the
+                // TYPE_COMMITTED allocations CreateResource makes). The result
+                // is a hint: ignored on purpose, as residency.rs says once.
+                ID3D12Pageable* pageable = piece->GetHeap();
+                if (pageable) {
+                    const D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_HIGH;
+                    device1->SetResidencyPriority(1, &pageable, &priority);
+                }
+                device1->Release();
+            }
+#endif
+        }
         *how = 2;
     } else {
         if (target) {

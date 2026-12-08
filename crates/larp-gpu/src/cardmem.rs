@@ -547,6 +547,28 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
+/// Local build, the VRAM part of PR #3320 (`LARP_LOW_VRAM_TRIM=1`, off by
+/// default): on a card under [`SHARE_UNDER`] ([`share_pool`]) the card-side
+/// shadow copies are capped at 512 MiB (1 GiB otherwise) and the mapped
+/// windows at 1.5 GiB (4 GiB), and an empty 128 MiB buffer heap is given
+/// back when the card is short of room instead of kept as a spare.
+pub(crate) fn low_vram_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_LOW_VRAM_TRIM");
+        if on {
+            tracing::info!("cardmem: low-VRAM trim on (LARP_LOW_VRAM_TRIM): smaller card shadow caps, spare heaps given back under pressure");
+        }
+        on
+    })
+}
+
+/// Read-only headroom check against the 80% card budget without mutating `PLACED_SINCE`.
+pub(crate) fn has_card_headroom(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,

@@ -78,7 +78,6 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         hash.update(&[larp_shader::emit::mesh_ls32() as u8]);
         // And whether f16 narrowing takes the host's conversion, which the
         // host's probe found to round as the console does (`crate::f16probe`).

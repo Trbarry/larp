@@ -1674,6 +1674,24 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
+/// DLSS-G's `DLSSG.JitterOffsetX/Y` for the upscaler's jitter `jitter` (render
+/// pixels): the same, in pixels. Given before in clip space (twice it over the
+/// render size, y turned), about a thousandth of that, DLSS-G took the jittered
+/// frames as unjittered, and thin, bright edges (road markings, cloud edges)
+/// shimmered in generated frames. dlssg-to-fsr3 hands the value on to
+/// FidelityFX's `jitterOffset`, which is in pixels; Streamline's constants carry
+/// it in pixels too (`ForStreamline::constants`).
+fn dlssg_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter
+}
+
+#[cfg(test)]
+#[test]
+fn dlssg_jitter_is_in_render_pixels() {
+    // A half-pixel jitter at a 2000x832 render stays half a pixel, not 0.0005.
+    assert_eq!(dlssg_jitter([0.5, -0.25]), [0.5, -0.25]);
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -1684,7 +1702,6 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
@@ -1707,10 +1724,21 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    // The upscaler's jitter is in render pixels; in clip space as the title
-    // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
+    // The jitter as the upscaler is given it, in render pixels: NGX's DLSS-G reads
+    // `DLSSG.JitterOffset` in pixels, as `DLSSG.MvecScale` is the scale to pixels
+    // ([`dlssg_jitter`]).
+    // Local build: `LARP_DLSSG_JITTER_CLIP=1` gives it in clip space again,
+    // as before #3366 (twice it, y down, over the render size).
+    static CLIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let clip = *CLIP.get_or_init(|| larp_core::switch::on("LARP_DLSSG_JITTER_CLIP"));
+    let [jitter_x, jitter_y] = if clip {
+        let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
+        [2.0 * inputs.jitter[0] / width, -2.0 * inputs.jitter[1] / height]
+    } else {
+        dlssg_jitter(inputs.jitter)
+    };
+    map.set_f32(c"DLSSG.JitterOffsetX", jitter_x);
+    map.set_f32(c"DLSSG.JitterOffsetY", jitter_y);
     map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
     map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
@@ -2349,6 +2377,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
