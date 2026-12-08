@@ -963,6 +963,7 @@ mod created;
 pub(crate) mod host;
 mod make;
 pub(crate) use make::kept as pipelines_kept;
+pub(crate) use make::first_asked as pipelines_first_asked;
 mod manifest;
 pub(crate) mod samplers;
 

@@ -627,6 +627,21 @@ pub(crate) fn kept() -> (u64, u64) {
     (KEPT_FOR_DRAWS.load(Ordering::Relaxed), KEPT_COMPUTE.load(Ordering::Relaxed))
 }
 
+/// Pipelines a draw (0) or a dispatch (1) asked for the first time this
+/// run ([`ready`]). A pipeline takes room in the driver's shader heap on
+/// the card at its first use, not at its making: in a probe on an RTX 5070
+/// Laptop (driver 621.40) 1,000 pipelines made took nothing of the card,
+/// about 40 KB each once drawn, and the room stayed taken after their
+/// release (later pipelines reused it). So these counts, not the
+/// pipelines made, go with the growth of the memory no pool names
+/// (`crate::hostmem`'s off-pool line).
+static FIRST_ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`FIRST_ASKED`]: graphics, compute.
+pub(crate) fn first_asked() -> (u64, u64) {
+    (FIRST_ASKED[0].load(Ordering::Relaxed), FIRST_ASKED[1].load(Ordering::Relaxed))
+}
+
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
@@ -662,6 +677,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
         }
+        FIRST_ASKED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);

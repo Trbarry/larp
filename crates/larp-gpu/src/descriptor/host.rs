@@ -383,6 +383,7 @@ impl HostHeap {
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
+            let stage = crate::hostmem::stage(if sampler { "sampler heaps" } else { "view heaps" });
             // SAFETY: plain heap creation.
             let heap = unsafe {
                 host.device
@@ -393,6 +394,7 @@ impl HostHeap {
                         NodeMask: 0,
                     })
             };
+            drop(stage);
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }

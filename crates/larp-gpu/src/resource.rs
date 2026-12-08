@@ -2003,6 +2003,139 @@ pub(crate) fn census() -> Census {
     c
 }
 
+/// The title's texture objects' host copies, in every build, for the
+/// inventory line ([`inventory_second`]): by kind, by size on the screen,
+/// those the host makes much larger than the title's own memory for them
+/// (a format the host widens, padding of a host layout), and the largest.
+/// One walk of the table, under its lock (some 16,000 textures: a
+/// millisecond or two), at most once a minute.
+fn inventory() -> String {
+    use std::collections::HashMap;
+    const MIB: u64 = 1 << 20;
+    const KIND: [&str; 4] = ["depth", "render target", "unordered access only", "sampled only"];
+    // By kind: how many, host bytes, title bytes; twins: how many, bytes.
+    let mut kinds = [[0u64; 3]; 4];
+    let mut twins = [0u64; 2];
+    // By (width, height) of render targets, depth and unordered access
+    // textures: how many and bytes.
+    let mut sizes: HashMap<(u64, u32), [u64; 2]> = HashMap::new();
+    // Host copies over half as big again as the title's memory for them,
+    // by (title format, host format): how many, host bytes, the excess.
+    let mut wide: HashMap<(u32, u32), [u64; 3]> = HashMap::new();
+    let mut largest: Vec<(u64, String)> = Vec::new();
+    let mut unmade = [0u64; 2];
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves the table before it is freed, under
+            // the lock held here (`Drop for Resource`).
+            let r = unsafe { &*(at as *const Resource) };
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let title = footprint(&r.desc).map_or(0, |f| f.size);
+            let Some((host, twin)) = made.as_ref() else {
+                unmade[0] += 1;
+                unmade[1] += title;
+                continue;
+            };
+            let kind = match r.desc.flags {
+                f if f & 2 != 0 => 0,
+                f if f & 1 != 0 => 1,
+                f if f & 4 != 0 => 2,
+                _ => 3,
+            };
+            let k = &mut kinds[kind];
+            (k[0], k[1], k[2]) = (k[0] + 1, k[1] + host.bytes, k[2] + title);
+            if let Some(t) = twin {
+                twins[0] += 1;
+                twins[1] += t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes);
+            }
+            if kind < 3 {
+                let s = sizes.entry((r.desc.width, r.desc.height)).or_default();
+                (s[0], s[1]) = (s[0] + 1, s[1] + host.bytes);
+            }
+            if title > 0 && host.bytes > title + title / 2 && host.bytes >= MIB {
+                // SAFETY: a plain query of a live texture.
+                let host_format = unsafe { host.texture.GetDesc() }.Format.0 as u32;
+                let w = wide.entry((r.desc.format, host_format)).or_default();
+                (w[0], w[1], w[2]) = (w[0] + 1, w[1] + host.bytes, w[2] + (host.bytes - title));
+            }
+            if host.bytes >= 8 * MIB {
+                largest.push((
+                    host.bytes,
+                    format!(
+                        "{}x{}x{} {} mips f{}{} {} {} MB (title {} MB)",
+                        r.desc.width,
+                        r.desc.height,
+                        r.desc.depth_or_array_size,
+                        r.desc.mip_levels,
+                        r.desc.format,
+                        if r.desc.sample_count > 1 { format!(" x{}", r.desc.sample_count) } else { String::new() },
+                        KIND[kind],
+                        host.bytes / MIB,
+                        title / MIB
+                    ),
+                ));
+            }
+        }
+    }
+    let mb = |b: u64| b / MIB;
+    let by_kind = (0..4)
+        .map(|i| format!("{} {} ({} MB, title {} MB)", KIND[i], kinds[i][0], mb(kinds[i][1]), mb(kinds[i][2])))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut sizes: Vec<_> = sizes.into_iter().collect();
+    sizes.sort_unstable_by_key(|&(_, [_, b])| std::cmp::Reverse(b));
+    let sizes = sizes
+        .iter()
+        .take(8)
+        .map(|&((w, h), [n, b])| format!("{w}x{h}: {n}, {} MB", mb(b)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut wide: Vec<_> = wide.into_iter().collect();
+    wide.sort_unstable_by_key(|&(_, [_, _, excess])| std::cmp::Reverse(excess));
+    let wide_all: u64 = wide.iter().map(|(_, w)| w[2]).sum();
+    let wide = wide
+        .iter()
+        .take(6)
+        .map(|&((title, host), [n, b, excess])| format!("f{title} as host f{host}: {n}, {} MB ({} MB more)", mb(b), mb(excess)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    largest.sort_unstable_by_key(|&(b, _)| std::cmp::Reverse(b));
+    let largest = largest.iter().take(8).map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("; ");
+    format!(
+        "texture objects' host copies: by kind {by_kind}; depth twins {} ({} MB); not yet made {} ({} MB of title \
+         memory); render targets, depth and unordered access textures by size, largest first: {sizes}; host copies \
+         over half as big again as the title's memory for them, {} MB more in all, by title and host format: {}; the \
+         largest: {}",
+        twins[0],
+        mb(twins[1]),
+        unmade[0],
+        mb(unmade[1]),
+        mb(wide_all),
+        if wide.is_empty() { "none".to_owned() } else { wide },
+        if largest.is_empty() { "none of 8 MB or more".to_owned() } else { largest },
+    )
+}
+
+/// Once a second (the memory account's): the inventory line ([`inventory`])
+/// at INFO when the texture objects' pool moved by 64 MB or more since the
+/// last one (a load, a change of the rendering's size), at most once a
+/// minute, and never before the pool holds 64 MB.
+pub(crate) fn inventory_second(textures_bytes: u64, now_ms: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const MOVED: u64 = 64 << 20;
+    const EVERY_MS: u64 = 60_000;
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let last_bytes = LAST[0].load(Relaxed);
+    let last_ms = LAST[1].load(Relaxed);
+    if textures_bytes < MOVED || textures_bytes.abs_diff(last_bytes) < MOVED || (last_ms != 0 && now_ms < last_ms + EVERY_MS) {
+        return;
+    }
+    LAST[0].store(textures_bytes, Relaxed);
+    LAST[1].store(now_ms.max(1), Relaxed);
+    tracing::info!("{}", inventory());
+}
+
 /// Host textures alive (the title's and the twins) and the bytes the host
 /// gives them, for the memory line.
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =

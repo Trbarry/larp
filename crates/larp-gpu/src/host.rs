@@ -1241,6 +1241,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::relief::second();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -3257,6 +3258,7 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        crate::hostmem::device_made(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -4434,6 +4436,41 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+
+/// Frees the scratch chunks no list holds ([`SPARE`]) past `most` bytes,
+/// those in the card's memory, the longest kept first (`crate::relief`:
+/// the card past its target). A list that needs one later makes it again
+/// ([`take_chunk`]), as when the spare is empty. Returns the bytes freed.
+pub(crate) fn trim_spare(most: u64) -> u64 {
+    let mut freed = Vec::new();
+    let mut bytes = 0;
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut at = 0;
+        while spare.bytes > most && at < spare.kept.len() {
+            if !spare.kept[at].0.card {
+                at += 1;
+                continue;
+            }
+            let (chunk, size) = spare.kept.remove(at);
+            spare.bytes -= size;
+            bytes += size;
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            freed.push(chunk);
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+    bytes
+}
+
+/// The scratch chunks no list holds ([`SPARE`]): their bytes.
+pub(crate) fn spare_bytes() -> u64 {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).bytes
+}
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -18087,6 +18124,7 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
+            let _stage = crate::hostmem::stage("swap chain");
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
