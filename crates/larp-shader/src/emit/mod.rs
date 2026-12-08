@@ -127,7 +127,7 @@ pub use lower::{host_uses_wave32, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_SLOT_MASK, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -174,6 +174,12 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether table words carry their raw view's alignment shift in bits 29..=30 (the host packs
+/// them, translations unpack them): `LARP_SHADER_OPT` bit 65536 ([`bitcode::opt::PACKED_SHIFTS`]).
+pub fn packed_table_shifts() -> bool {
+    shader_opt() & bitcode::opt::PACKED_SHIFTS != 0
+}
+
 /// `LARP_NATIVE_F16_RNE=1`: an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
 /// `rtz`: about 42 integer operations on the bits) takes about 18 operations with the native
 /// half type (SM 6.2; the module already says SM 6.6): the f32 adder rounds the value to the half
@@ -214,9 +220,12 @@ pub fn native_f16_rne() -> bool {
 ///   and a min.
 ///   32768 `s_buffer_load_dwordx2..x16` through a raw view as loads of up to
 ///   four dwords (port of #2691).
-///   Every default pass but one: `0xfc7f` without that bit (`0xf87f` without
-///   1024, `0xf47f` without 2048, `0xec7f` without 4096, `0xdc7f` without
-///   8192, `0xbc7f` without 16384, `0x7c7f` without 32768).
+///   65536 a table's raw views take their alignment shift from bits 29..=30
+///   of the table word the host packs, not from `t<SLOT_SHIFTS>` (port of #2692).
+///   Every default pass but one: `0x1fc7f` without that bit (`0x1f87f` without
+///   1024, `0x1f47f` without 2048, `0x1ec7f` without 4096, `0x1dc7f` without
+///   8192, `0x1bc7f` without 16384, `0x17c7f` without 32768, `0xfc7f` without
+///   65536).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -1323,7 +1332,8 @@ mod tests {
         use super::bitcode::opt::{ALL, BARRIERS, HOIST, LICM, OPT_IN};
 
         assert_eq!(parse_shader_opt(None) & OPT_IN, 0);
-        assert_eq!(parse_shader_opt(Some("0xffff")), ALL);
+        assert_eq!(parse_shader_opt(Some("0xffffffff")), ALL);
+        assert_eq!(parse_shader_opt(Some("0xffff")), ALL & 0xffff);
         assert_eq!(parse_shader_opt_licm(None), 0);
         assert_eq!(parse_shader_opt_licm(Some("")), 0);
         assert_eq!(parse_shader_opt_licm(Some("0")), 0);

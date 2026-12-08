@@ -117,10 +117,15 @@ pub const MED3: u32 = 16384;
 /// Not a pass over the module: an `s_buffer_load_dwordx2..x16` through a raw view reads
 /// up to four dwords a load (`lower.rs`, port of #2691), not one.
 pub const WIDE_SMEM: u32 = 32768;
+/// Not a pass over the module: a raw view read through a table's list takes its
+/// alignment shift from bits 29..=30 of the list's word (`shader.rs` `TABLE_SLOT_MASK`)
+/// where every leaf is such a word, not from `t<SLOT_SHIFTS>`; the host packs them
+/// (`larp-gpu` `draw.rs`, port of #2692).
+pub const PACKED_SHIFTS: u32 = 65536;
 /// The default passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FINITE_MUL | COALESCE | SIGNED_ZERO;
 /// Lowering choices (not passes over the module) made by default.
-pub const LOWERING: u32 = FIRST | RCP | MED3 | WIDE_SMEM;
+pub const LOWERING: u32 = FIRST | RCP | MED3 | WIDE_SMEM | PACKED_SHIFTS;
 /// Every default pass.
 pub const ALL: u32 = MODULE | LOWERING;
 /// Opt-in module passes enabled separately via `LARP_SHADER_OPT_LICM`.
