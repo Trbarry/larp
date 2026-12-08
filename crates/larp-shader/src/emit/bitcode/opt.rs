@@ -114,10 +114,13 @@ pub const SIGNED_ZERO: u32 = 8192;
 /// Not a pass over the module: `v_med3_f32` of two constants lowers to a max and a
 /// min (`lower.rs` `med3`) instead of the general median and its NaN test.
 pub const MED3: u32 = 16384;
+/// Not a pass over the module: an `s_buffer_load_dwordx2..x16` through a raw view reads
+/// up to four dwords a load (`lower.rs`, port of #2691), not one.
+pub const WIDE_SMEM: u32 = 32768;
 /// The default passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FINITE_MUL | COALESCE | SIGNED_ZERO;
 /// Lowering choices (not passes over the module) made by default.
-pub const LOWERING: u32 = FIRST | RCP | MED3;
+pub const LOWERING: u32 = FIRST | RCP | MED3 | WIDE_SMEM;
 /// Every default pass.
 pub const ALL: u32 = MODULE | LOWERING;
 /// Opt-in module passes enabled separately via `LARP_SHADER_OPT_LICM`.

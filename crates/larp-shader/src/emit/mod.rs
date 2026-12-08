@@ -212,9 +212,11 @@ pub fn native_f16_rne() -> bool {
 ///   changes nothing, or no use sees the sign of the zero.
 ///   16384 `v_med3_f32` of two constants whose range holds no zero as a max
 ///   and a min.
-///   Every default pass but one: `0x7c7f` without that bit (`0x787f` without
-///   1024, `0x747f` without 2048, `0x6c7f` without 4096, `0x5c7f` without
-///   8192, `0x3c7f` without 16384).
+///   32768 `s_buffer_load_dwordx2..x16` through a raw view as loads of up to
+///   four dwords (port of #2691).
+///   Every default pass but one: `0xfc7f` without that bit (`0xf87f` without
+///   1024, `0xf47f` without 2048, `0xec7f` without 4096, `0xdc7f` without
+///   8192, `0xbc7f` without 16384, `0x7c7f` without 32768).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
