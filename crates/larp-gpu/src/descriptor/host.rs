@@ -1226,6 +1226,90 @@ impl HostHeap {
         true
     }
 
+    /// Stale title slots: those that keep a host resource for a view the
+    /// title has ended (its object released, `super::forget`), when
+    /// `ended` holds, and those that keep one `pinned` names (a resource
+    /// in a heap that is to go, `crate::poolheap`), whatever their view.
+    /// Each as (index, the slot's record key, the kept resource), for
+    /// [`HostHeap::null_stale`] to null a few frames later if nothing
+    /// changed. Looks at every title slot: for a frame reset, not a frame.
+    pub(crate) fn find_stale(&self, ended: bool, pinned: &dyn Fn(&ID3D12Resource) -> bool) -> Vec<(u32, u64, usize)> {
+        use windows::core::Interface;
+        let mut found = Vec::new();
+        if self.sampler {
+            return found;
+        }
+        for index in 0..self.count.min(self.kept.len() as u32) {
+            let Some(kept) = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                continue;
+            };
+            let key = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let gone = ended
+                && key != 0
+                && key != REMADE_AWAY
+                && view_at(key as u32, (key >> 32) as u32).is_none()
+                && super::ended_view(key as u32, (key >> 32) as u32).is_some();
+            if gone || pinned(&kept) {
+                found.push((index, key, kept.as_raw() as usize));
+            }
+        }
+        found
+    }
+
+    /// Makes the slots [`HostHeap::find_stale`] found null and lets go of
+    /// what they kept (retired: a list still running may read it), each
+    /// only if its record key and kept resource are still those found: a
+    /// slot the title wrote since is its own again. The null is of the kind
+    /// the slot's view was, by its words and its kept resource (buffer or
+    /// texture): the view's title object may be gone and is not read. The
+    /// number made null.
+    pub(crate) fn null_stale(&self, found: &[(u32, u64, usize)]) -> u64 {
+        use windows::core::Interface;
+        let mut nulled = 0;
+        for &(index, key, raw) in found {
+            let Some(slot) = self.kept.get(index as usize) else { continue };
+            let _stripe = self.made_locks[self.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != key {
+                continue;
+            }
+            let buffer = {
+                let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(kept) = kept.as_ref().filter(|k| k.as_raw() as usize == raw) else { continue };
+                // SAFETY: a plain query of a live resource.
+                unsafe { kept.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            };
+            let (i, generation) = (key as u32, (key >> 32) as u32);
+            let at = self.cpu(index);
+            match view_at(i, generation).or_else(|| super::ended_view(i, generation)) {
+                Some(View::Shader(..)) if buffer => null_buffer_view(at),
+                Some(View::Shader(_, desc)) => null_for(&View::Shader(0, desc), at),
+                Some(View::Unordered(_, _, desc)) => {
+                    const BUFFER: u32 = 1;
+                    let desc = match desc {
+                        Some(mut d) if buffer => {
+                            d[1] = BUFFER;
+                            Some(d)
+                        }
+                        None if buffer => Some([0, BUFFER, 0, 0, 0, 0, 0, 0, 0, 0]),
+                        d => d,
+                    };
+                    null_for(&View::Unordered(0, 0, desc), at);
+                }
+                Some(view @ (View::Constant(..) | View::Placed(..))) => null_for(&view, at),
+                _ if buffer => null_buffer_view(at),
+                _ => null_view(at),
+            }
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+            self.set_shift(index, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, 0);
+            self.keep(index, None);
+            nulled += 1;
+        }
+        nulled
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -3780,7 +3864,7 @@ impl TextureSide {
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
+            View::Unordered(resource, ..) => match crate::resource::host_side_twin(*resource as crate::object::This) {
                 Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
                 None => TextureSide::default(),
             },

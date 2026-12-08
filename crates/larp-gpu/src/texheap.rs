@@ -59,6 +59,17 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_heap_of(texture: *mut c_void, heap: *mut *mut c_void, size: *mut u64, pooled: *mut i32);
+    fn larp_d3d12ma_heaps(
+        heap: *mut *mut c_void,
+        size: *mut u64,
+        taken: *mut u64,
+        pool: *mut u32,
+        most: u32,
+        all: *mut u64,
+        all_taken: *mut u64,
+    ) -> u32;
+    fn larp_d3d12ma_trim(heaps: *mut c_void) -> u64;
 }
 
 /// Default top-tier heap size on 12+ GB cards (16/32/32/64/64 MiB pools).
@@ -152,7 +163,8 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block_size(host));
+    // 2: never a heap made (a move, [`never_grow`]).
+    let grow: i32 = if NEVER_GROW.get() { 2 } else { crate::cardmem::may_grow(block_size(host)).into() };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -161,7 +173,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            grow,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -220,6 +232,78 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+std::thread_local! {
+    /// On this thread a texture placed now takes free space of the heaps
+    /// there are or none ([`never_grow`]).
+    static NEVER_GROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every texture it places taking free space of the heaps
+/// there are, never a heap made for it (refused instead): a move that
+/// compacts the heaps (`crate::mips` `compact`).
+pub(crate) fn never_grow<R>(f: impl FnOnce() -> R) -> R {
+    NEVER_GROW.set(true);
+    let r = f();
+    NEVER_GROW.set(false);
+    r
+}
+
+/// The heap the piece of `texture` (placed here) lies in, as its pointer,
+/// with the piece's bytes, if it is a heap of the pools (not one of its
+/// own).
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<(usize, u64)> {
+    let (mut heap, mut size, mut pooled) = (std::ptr::null_mut(), 0u64, 0i32);
+    // SAFETY: a live resource; the out pointers are ours.
+    unsafe { larp_d3d12ma_heap_of(texture.as_raw(), &mut heap, &mut size, &mut pooled) };
+    (!heap.is_null() && pooled != 0).then_some((heap as usize, size))
+}
+
+/// A pool heap that holds pieces ([`heaps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeapUse {
+    pub(crate) heap: usize,
+    pub(crate) size: u64,
+    pub(crate) taken: u64,
+    pub(crate) pool: u32,
+}
+
+/// The pool heaps that hold pieces, and the bytes of all of them and of
+/// their pieces (what they hold free is stranded there). Empty if no
+/// texture was placed yet.
+pub(crate) fn heaps() -> (Vec<HeapUse>, u64, u64) {
+    const MOST: usize = 1024;
+    let mut heap = vec![std::ptr::null_mut(); MOST];
+    let (mut size, mut taken, mut pool) = (vec![0u64; MOST], vec![0u64; MOST], vec![0u32; MOST]);
+    let (mut all, mut all_taken) = (0u64, 0u64);
+    if ALLOCATOR.get().and_then(Option::as_ref).is_none() {
+        return (Vec::new(), 0, 0);
+    }
+    // SAFETY: arrays of `MOST` each; the out pointers are ours.
+    let n = unsafe {
+        larp_d3d12ma_heaps(
+            heap.as_mut_ptr(),
+            size.as_mut_ptr(),
+            taken.as_mut_ptr(),
+            pool.as_mut_ptr(),
+            MOST as u32,
+            &mut all,
+            &mut all_taken,
+        )
+    } as usize;
+    let list = (0..n.min(MOST))
+        .map(|i| HeapUse { heap: heap[i] as usize, size: size[i], taken: taken[i], pool: pool[i] })
+        .collect();
+    (list, all, all_taken)
+}
+
+/// Gives back the empty heap each pool keeps for its next textures
+/// (`d3d12ma/shim.cpp` `larp_d3d12ma_trim`): the bytes given back.
+pub(crate) fn trim() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_trim(allocator.0) }
 }
 
 #[cfg(test)]

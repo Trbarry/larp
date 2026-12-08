@@ -415,7 +415,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = host_side_twin(this)?;
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -433,7 +433,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = host_side_twin(this)?;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -1201,6 +1201,9 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// Its colour twin was asked for ([`host_side_twin`]): made, or refused
+    /// and not tried again.
+    twin_tried: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1577,7 +1580,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
+        // The colour twin at the first unordered access use, where the twins
+        // are made lazily ([`host_side_twin`]).
+        let twin = if lazy_twins() {
+            None
+        } else {
+            r.host.twin_tried.store(true, Relaxed);
+            twin_texture(&r.desc, &texture)
+        };
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2109,6 +2119,45 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// Whether a depth texture's colour twins (`Twin`: the colour twin, the
+/// depth plane's twin and the buffer a stencil plane goes through) are
+/// made at its first unordered access use ([`host_side_twin`]: a view, a
+/// barrier into or out of that layout) instead of with its host copy:
+/// every depth texture the title creates with unordered access had them,
+/// used or not. On (`LARP_LAZY_DEPTH_TWINS=0`: made with the host copy).
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_LAZY_DEPTH_TWINS", "depth textures' colour twins made at their first unordered access use")
+}
+
+/// As [`host_side`], for an unordered access use of title texture `this`
+/// (its view, a barrier into or out of that layout): a depth texture's
+/// colour twin is made now if it has none yet ([`lazy_twins`]). The first
+/// such use is a barrier into the layout or a view of it, ahead of any
+/// write of the twin: a barrier into the layout gives the twin what the
+/// depth texture holds (`crate::barriers`).
+pub(crate) fn host_side_twin(this: This) -> Option<Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let made = host_side(this)?;
+    let r = resource(this);
+    if made.1.is_some() || r.desc.flags & 6 != 6 || r.host.twin_tried.load(Relaxed) {
+        return Some(made);
+    }
+    let mut guard = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((host, twin)) = guard.as_mut() else { return Some(made) };
+    if twin.is_none() && !r.host.twin_tried.swap(true, Relaxed) {
+        *twin = twin_texture(&r.desc, &host.texture);
+        if twin.is_some() {
+            TWINS_LATE.fetch_add(1, Relaxed);
+        }
+    }
+    guard.clone()
+}
+
+/// Colour twins made at a first unordered access use ([`host_side_twin`]),
+/// since the start.
+pub(crate) static TWINS_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2473,6 +2522,7 @@ fn new_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            twin_tried: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
