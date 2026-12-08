@@ -1431,6 +1431,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if count > 0 {
+            // (a transition is recorded here as the texture barrier it stands for)
+            crate::cardzones::own(list, crate::cardzones::TITLE_BARRIERS);
+        }
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
@@ -1556,6 +1560,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
+    crate::cardzones::own(list, crate::cardzones::TITLE_COPIES);
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -1652,6 +1657,7 @@ fn copy_resource_on(list: &crate::host::HostList, dst: This, src: This) {
         if crate::texture::title_written(from) {
             crate::texture::used(src);
         }
+        crate::cardzones::own(list, crate::cardzones::TITLE_COPIES);
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
@@ -1732,6 +1738,7 @@ fn copy_texture_region_on(
     let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
         return;
     };
+    crate::cardzones::own(list, crate::cardzones::TITLE_COPIES);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -2089,6 +2096,7 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        crate::cardzones::own(list, crate::cardzones::TITLE_COPIES);
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -2191,6 +2199,7 @@ fn clear_rtv_on(
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
+        crate::cardzones::own(list, crate::cardzones::TITLE_CLEARS);
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
@@ -2253,6 +2262,7 @@ fn clear_dsv_on(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
+    crate::cardzones::own(list, crate::cardzones::TITLE_CLEARS);
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2463,6 +2473,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
     if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
+        crate::cardzones::own(list, crate::cardzones::TITLE_BARRIERS);
         crate::barriers::sync_wait(list);
         #[cfg(feature = "diagnostics")]
         crate::barriers::title_ordered_indirect(list);

@@ -109,9 +109,19 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-/// The mark at the start of a list ([`own`]): what the title records before
-/// its first draw or dispatch there (clears, copies, barriers).
+/// The mark at the start of a list ([`own`]): what is recorded there before
+/// the first of the title's draws, dispatches, clears, copies or barriers
+/// (each of which has a mark of its own).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
+
+/// The marks of the title's commands that are neither draws nor dispatches
+/// ([`own`], `crate::list`): its clears (and the layout changes they need),
+/// its copies and resolves on the card, and its barriers and waits for
+/// earlier work. Without them their work went to the stretch of the mark
+/// before: [`START`] at a list's start, else the draws or dispatch before.
+pub(crate) const TITLE_CLEARS: &str = "title: clears";
+pub(crate) const TITLE_COPIES: &str = "title: copies and resolves on the card";
+pub(crate) const TITLE_BARRIERS: &str = "title: barriers and waits for earlier work";
 
 /// The mark behind the layer's answer to the title's upscaler dispatch
 /// ([`own`]; `crate::dlss`, `crate::fsr`): what the title records from
@@ -1249,7 +1259,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod name_tests {
-    use super::{AFTER_UPSCALER, START};
+    use super::{AFTER_UPSCALER, START, TITLE_BARRIERS, TITLE_CLEARS, TITLE_COPIES};
     use crate::ffx::Library;
 
     /// The card's time is summed by a mark's name: two kinds of work under
@@ -1265,6 +1275,9 @@ mod name_tests {
             crate::dlssfg::CARD_INPUTS,
             AFTER_UPSCALER,
             crate::hudless::CARD_COPY,
+            TITLE_CLEARS,
+            TITLE_COPIES,
+            TITLE_BARRIERS,
         ];
         let wanted = [
             "list start, before a draw or dispatch",
@@ -1274,6 +1287,9 @@ mod name_tests {
             "layer: frame generation's copies of depth and motion vectors",
             "the title's work behind its upscaler dispatch",
             "layer: frame generation's copy of the colour without the interface",
+            "title: clears",
+            "title: copies and resolves on the card",
+            "title: barriers and waits for earlier work",
         ];
         assert_eq!(names, wanted);
     }
