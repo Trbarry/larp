@@ -427,6 +427,24 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// The bits of an f32 constant, or of the float view (`bitcast`) of a 32-bit integer
+    /// constant; `None` for anything else.
+    pub fn float_value(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(x) => Some(x),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, k @ V::Const(_)) if matches!(self.types[self.type_of(k).0 as usize], TypeDef::Int(32)) => {
+                    self.int_value(k).map(|x| x as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {

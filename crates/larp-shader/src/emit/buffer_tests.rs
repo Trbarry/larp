@@ -1661,6 +1661,59 @@ mod gpu {
         eprintln!("rcp: {differ} of {} results differ from the division, {inexact} divisions not correctly rounded", cases.len() * 2);
     }
 
+    /// `opt::MED3` (a median of two constants as a max and a min) and
+    /// `opt::SIGNED_ZERO` (max/min zero fix-ups dropped where nothing sees them)
+    /// against the translation without them, bit for bit, on the host GPU and WARP.
+    #[test]
+    fn med3_of_constants_and_unseen_zero_fixups_match_baseline_bit_for_bit_on_gpu() {
+        use super::super::{bitcode::opt, with_shader_opt};
+        const fn vop3(op: u32, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [(0xD5u32 << 24) | ((op & 0x3FF) << 16) | (vdst as u32), (src0 as u32 & 0x1FF) | ((src1 as u32 & 0x1FF) << 9) | ((src2 as u32 & 0x1FF) << 18)]
+        }
+        const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+            ((op & 0x3F) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+        let mut xs: Vec<u32> = vec![
+            0, 0x8000_0000, 1, 0x8000_0001, 0x3F80_0000, 0xBF80_0000, 0x3F00_0000, 0x4080_0000, 0x4100_0000,
+            0xC100_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0x3F7F_FFFF, 0x3F80_0001,
+            0x407F_FFFF, 0x4080_0001, 0xBF7F_FFFF, 0xBF80_0001,
+        ];
+        xs.extend((0..64u32).map(|i| i.wrapping_mul(0x9E37_79B9)));
+        let mut cases = Vec::new();
+        for &x in &xs {
+            for &y in &xs[..21] {
+                cases.push([x, y, 0, 0]);
+            }
+        }
+        let bodies: Vec<(&str, Vec<u32>, u32)> = vec![
+            // med3(1, v1, 4), med3(v1, -1, -4), med3(2, 0.5, v1): ranges without zero
+            ("med3_positive", vop3(0x157, 0, 242, vgpr(1), 246).to_vec(), opt::MED3),
+            ("med3_negative", vop3(0x157, 0, vgpr(1), 243, 247).to_vec(), opt::MED3),
+            ("med3_swapped", vop3(0x157, 0, 244, 240, vgpr(1)).to_vec(), opt::MED3),
+            // max(v1, v2) + 1.0: the sign of a zero maximum is not seen.
+            ("max_plus_one", vec![vop2(0x10, 3, vgpr(1), 2), vop2(0x03, 0, 242, 3)], opt::SIGNED_ZERO),
+            // min(v1, v2) stored: the fix-up stays.
+            ("min_stored", vec![vop2(0x0F, 0, vgpr(1), 2)], opt::SIGNED_ZERO),
+        ];
+        for (name, body, bit) in bodies {
+            let base = with_shader_opt(opt::ALL & !bit, || build_valu_cs(&body));
+            let new = with_shader_opt(opt::ALL, || build_valu_cs(&body));
+            if name != "min_stored" {
+                assert!(new.dxil.len() < base.dxil.len(), "{name}: {} not below {}", new.dxil.len(), base.dxil.len());
+            }
+            let mut want = Vec::new();
+            run_cases(&base, &cases, |backend, _, got| want.push((backend.to_string(), got)));
+            let mut i = 0;
+            run_cases(&new, &cases, |backend, [x, y, ..], got| {
+                let (ref b, w) = want[i];
+                i += 1;
+                assert_eq!(backend, b);
+                let nan = f32::from_bits(got).is_nan() && f32::from_bits(w).is_nan();
+                assert!(got == w || nan, "{name} ({backend}): ({x:#010x}, {y:#010x}) gives {got:#010x}, was {w:#010x}");
+            });
+        }
+    }
+
     /// `v_cvt_f16_f32` (nearest even, MODE's default) on the host GPU and
     /// WARP against IEEE round-to-nearest-even on the bits: every f16 value,
     /// the halfway points to its neighbours and one f32 ulp either side

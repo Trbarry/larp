@@ -206,8 +206,15 @@ pub fn native_f16_rne() -> bool {
 ///   2048 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
 ///   calls into wide loads and folds `UMin` clamps a bound already meets
 ///   (port of #1509).
-///   Every default pass but one: `0xc7f` without that bit (`0x87f` without
-///   1024, `0x47f` without 2048).
+///   4096 `v_rcp_f32` as `fdiv arcp` (the host's approximate reciprocal; the
+///   console's is within 1 ULP too).
+///   8192 drops a float max/min's `-0 < +0` fix-up where it never fires,
+///   changes nothing, or no use sees the sign of the zero.
+///   16384 `v_med3_f32` of two constants whose range holds no zero as a max
+///   and a min.
+///   Every default pass but one: `0x7c7f` without that bit (`0x787f` without
+///   1024, `0x747f` without 2048, `0x6c7f` without 4096, `0x5c7f` without
+///   8192, `0x3c7f` without 16384).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

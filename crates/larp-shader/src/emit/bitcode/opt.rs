@@ -108,10 +108,16 @@ pub const FIRST: u32 = 32;
 /// approximate reciprocal, as the console's own is: within 1 ULP) instead of
 /// a correctly rounded division (`lower.rs`).
 pub const RCP: u32 = 4096;
+/// Drops the `-0 < +0` fix-up of a float max/min (`Lower::max_min`) where it
+/// never fires, changes nothing, or no use sees the sign of the zero it picks.
+pub const SIGNED_ZERO: u32 = 8192;
+/// Not a pass over the module: `v_med3_f32` of two constants lowers to a max and a
+/// min (`lower.rs` `med3`) instead of the general median and its NaN test.
+pub const MED3: u32 = 16384;
 /// The default passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FINITE_MUL | COALESCE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FINITE_MUL | COALESCE | SIGNED_ZERO;
 /// Lowering choices (not passes over the module) made by default.
-pub const LOWERING: u32 = FIRST | RCP;
+pub const LOWERING: u32 = FIRST | RCP | MED3;
 /// Every default pass.
 pub const ALL: u32 = MODULE | LOWERING;
 /// Opt-in module passes enabled separately via `LARP_SHADER_OPT_LICM`.
@@ -718,8 +724,19 @@ impl Module {
         if passes & (FINITE_MUL | DEAD) == FINITE_MUL | DEAD {
             self.drop_dead();
         }
-        if passes & FINITE_MUL != 0 && self.simplify_legacy_mul() {
+        if passes & FINITE_MUL != 0 && self.simplify_legacy_mul(false) {
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                self.merge(passes);
+            }
+        }
+        // Apart from FINITE_MUL: each pass's proofs take the other's forms as
+        // they stand (a guard testing a fix-up's value for zero, a fix-up's
+        // bound under a guard).
+        if passes & SIGNED_ZERO != 0 {
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+            if self.simplify_legacy_mul(true) && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                 self.merge(passes);
             }
         }
@@ -3086,7 +3103,7 @@ impl Module {
     /// (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
     /// analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
     /// impossible or unobservable at every use (accounting for host FTZ).
-    fn simplify_legacy_mul(&mut self) -> bool {
+    fn simplify_legacy_mul(&mut self, zero_sign: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -3332,6 +3349,12 @@ impl Module {
             let matches_arg = |iv: V, fv: V| -> bool {
                 if let (Some((32, ibits)), Some(fbits)) = (m.int_k(iv), m.float_bits_k(fv)) {
                     return ibits as u32 == fbits;
+                }
+                // `iv` the integer view of `fv`, or `fv` the float view of `iv`.
+                if let V::Inst(fi) = fv
+                    && matches!(m.insts[fi as usize].op, Op::Cast(Cast::Bitcast, src) if src == iv)
+                {
+                    return true;
                 }
                 let V::Inst(bi) = iv else { return false };
                 matches!(m.insts[bi as usize].op, Op::Cast(Cast::Bitcast, src) if src == fv)
@@ -3875,6 +3898,21 @@ impl Module {
                 let Op::Select(cond, t_v, f_v) = self.insts[i as usize].op else {
                     continue;
                 };
+                if zero_sign {
+                    // [`SIGNED_ZERO`]: a max/min zero fix-up (`Lower::max_min`) that never
+                    // fires (an operand is never zero, its bits never 0 or 0x80000000), that
+                    // gives what the host's max/min gives when it fires (both operands
+                    // never -0: two +0), or whose zero's sign no use sees.
+                    if let Some((_, a, b)) = is_max_min_zero_fixup(self, cond, t_v, f_v) {
+                        let (ba, bb) = (get_bound(self, &bounds, a), get_bound(self, &bounds, b));
+                        let unseen = has_use[i as usize] && all_neg_zero_insensitive[i as usize];
+                        if ba.is_nonzero() || bb.is_nonzero() || (ba.no_neg_zero && bb.no_neg_zero) || unseen {
+                            repl[i as usize] = Some(f_v);
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
                 if !is_float_ty(self, self.insts[i as usize].ty)
                     || self.float_bits_k(t_v) != Some(0)
                 {
@@ -5732,6 +5770,75 @@ mod tests {
         assert_eq!(count_selects(&m), 3);
         m.optimise(DEAD | FOLD | FINITE_MUL);
         assert_eq!(count_selects(&m), 2);
+    }
+
+    /// `Lower::max_min`'s form: the host's max/min, and for two zeros the
+    /// console's (-0 below +0).
+    fn emit_fixed_max_min(m: &mut Module, b: usize, f32t: Ty, i32t: Ty, is_max: bool, a: V, bb: V) -> V {
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let op = m.i32(if is_max { 35 } else { 36 });
+        let r = m.call(b, bin_fn, vec![op, a, bb]);
+        let ia = m.cast(b, Cast::Bitcast, a, i32t);
+        let ib = m.cast(b, Cast::Bitcast, bb, i32t);
+        let either = m.bin(b, Bin::Or, ia, ib);
+        let mag = m.i32(0x7FFF_FFFF);
+        let either = m.bin(b, Bin::And, either, mag);
+        let iz = m.i32(0);
+        let zeros = m.cmp(b, pred::EQ, either, iz);
+        let sign = m.bin(b, if is_max { Bin::And } else { Bin::Or }, ia, ib);
+        let signed = m.cast(b, Cast::Bitcast, sign, f32t);
+        m.select(b, zeros, signed, r)
+    }
+
+    #[test]
+    fn signed_zero_drops_max_min_fixups_only_where_they_change_nothing_seen() {
+        // (operands, use): whether the fix-up goes.
+        for case in 0..7 {
+            let (mut m, b, f32t, i32t) = mk_fm_module();
+            let u0 = emit_unknown_f32(&mut m, b, f32t, "u0");
+            let u1 = emit_unknown_f32(&mut m, b, f32t, "u1");
+            let s0 = emit_unary_f32(&mut m, b, f32t, i32t, 7, u0);
+            let s1 = emit_unary_f32(&mut m, b, f32t, i32t, 7, u1);
+            let half = m.f32(0.5f32.to_bits());
+            let k = m.f32(0x3F80_0000);
+            let (r, gone) = match case {
+                // Unknowns, stored: the sign of a zero shows.
+                0 => (emit_fixed_max_min(&mut m, b, f32t, i32t, true, u0, u1), false),
+                // Two saturated values are never -0: two zeros are two +0.
+                1 => (emit_fixed_max_min(&mut m, b, f32t, i32t, false, s0, s1), true),
+                // One operand at least 0.5 is never zero.
+                2 => {
+                    let p = m.bin(b, Bin::Add, s1, half);
+                    (emit_fixed_max_min(&mut m, b, f32t, i32t, true, u0, p), true)
+                }
+                // Compared: the sign of a zero does not show.
+                3 => {
+                    let r = emit_fixed_max_min(&mut m, b, f32t, i32t, true, u0, u1);
+                    let c = m.cmp(b, pred::OLT, r, k);
+                    (m.select(b, c, k, half), true)
+                }
+                // Added to 1.
+                4 => {
+                    let r = emit_fixed_max_min(&mut m, b, f32t, i32t, false, u0, u1);
+                    (m.bin(b, Bin::Add, r, k), true)
+                }
+                // Used by a legacy product guarded on it.
+                5 => {
+                    let r = emit_fixed_max_min(&mut m, b, f32t, i32t, true, u0, u1);
+                    (emit_legacy_mul(&mut m, b, r, u1), true)
+                }
+                // Multiplied by an unknown: -0 * 2 shows.
+                _ => {
+                    let r = emit_fixed_max_min(&mut m, b, f32t, i32t, true, u0, u1);
+                    (m.bin(b, Bin::Mul, r, u1), false)
+                }
+            };
+            emit_sink(&mut m, b, f32t, r);
+            let before = count_selects(&m);
+            m.optimise(DEAD | FOLD | SIGNED_ZERO);
+            assert_eq!(count_selects(&m), before - usize::from(gone), "case {case}");
+        }
     }
 
     #[test]

@@ -5226,6 +5226,27 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Two constants k1, k2 (not NaNs) and a value x: the median is x clamped to
+        // [min(k1, k2), max(k1, k2)], and for a NaN x the least of the three is the low
+        // end, which the host's maximum (skipping the NaN) and minimum give as well.
+        if super::shader_opt() & super::bitcode::opt::MED3 != 0 {
+            let k = |v: V| self.s.m.float_value(v).filter(|&k| !f32::from_bits(k).is_nan());
+            let split = match (k(a), k(b), k(third)) {
+                (Some(x), Some(y), None) => Some((x, y, third)),
+                (Some(x), None, Some(y)) => Some((x, y, b)),
+                (None, Some(x), Some(y)) => Some((x, y, a)),
+                _ => None,
+            };
+            if let Some((x, y, v)) = split {
+                let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
+                let (lo, hi) = if fx <= fy { (x, y) } else { (y, x) };
+                if f32::from_bits(lo) > 0.0 || f32::from_bits(hi) < 0.0 {
+                    let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+                    let t = self.binary(35, v, lo);
+                    return self.binary(36, t, hi);
+                }
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
