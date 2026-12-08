@@ -126,10 +126,16 @@ pub const PACKED_SHIFTS: u32 = 65536;
 /// `RootType::Table` list is read at `((user_data >> 5) << 2) + k`, the base made once in
 /// the entry block (`lower.rs` `table_byte_base`, port of #2805).
 pub const TABLE_BASE: u32 = 131072;
+/// Not a pass over the module: a table's constant view read only at offsets fixed in
+/// the code, from one fixed place of its table, is read through a root SRV of its own
+/// (`t128`..`t143` space1, `shader.rs` `SLOT_DIRECT_BASE`) the host binds at its bytes,
+/// not through the table's list and a heap handle (`lower.rs` `direct_candidates`,
+/// `larp-gpu` `draw.rs` `direct_constants`; port of #3458).
+pub const DIRECT_CONSTANTS: u32 = 262144;
 /// The default passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FINITE_MUL | COALESCE | SIGNED_ZERO;
 /// Lowering choices (not passes over the module) made by default.
-pub const LOWERING: u32 = FIRST | RCP | MED3 | WIDE_SMEM | PACKED_SHIFTS | TABLE_BASE;
+pub const LOWERING: u32 = FIRST | RCP | MED3 | WIDE_SMEM | PACKED_SHIFTS | TABLE_BASE | DIRECT_CONSTANTS;
 /// Every default pass.
 pub const ALL: u32 = MODULE | LOWERING;
 /// Opt-in module passes enabled separately via `LARP_SHADER_OPT_LICM`.

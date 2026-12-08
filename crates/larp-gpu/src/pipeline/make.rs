@@ -2802,6 +2802,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            lists: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -2987,6 +2988,7 @@ mod tests {
                 container: Default::default(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                lists: OnceLock::new(),
             })
         };
         let mesh_ps = Arc::new(Pending::new(vec![mk_shader("mesh", "m1"), mk_shader("pixel", "p1")], None));
