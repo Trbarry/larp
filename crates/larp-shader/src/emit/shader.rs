@@ -806,6 +806,58 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// Maximum mesh output storage (bytes) eligible for opt-in adaptive `LARP_MESH_LS32=auto`
+    /// (`1`/`on`/`true`/`yes`, [`super::MeshLs32::Auto`]): compact depth/shadow/lightweight
+    /// geometry meshes (`<= 8 KiB`) fold cleanly to 1 warp (`[32, 1, 1]`) for higher SM occupancy,
+    /// whereas heavy high-attribute G-Buffer / foliage meshes (`> 8 KiB`) remain at `[128, 1, 1]`
+    /// so output-buffer-capped SMs keep 4 active warps per workgroup.
+    const MESH_LS32_AUTO_MAX_OUTPUT_BYTES: u64 = 8192;
+
+    /// Attempts to fold a proven-safe 1D mesh shader (`threads = 32 * passes`, `passes in 2..=4`)
+    /// to single-warp `[32, 1, 1]` execution on 32-lane hosts (`LARP_MESH_LS32`).
+    pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
+        if !super::host_uses_wave32() {
+            return false;
+        }
+        let mode = super::mesh_ls32();
+        if mode == super::MeshLs32::Off {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        if mode == super::MeshLs32::Auto {
+            let out_bytes = container::mesh_output_bytes(
+                &self.outputs,
+                &self.prims,
+                mesh.max_vertices,
+                mesh.max_primitives,
+            );
+            if out_bytes > Self::MESH_LS32_AUTO_MAX_OUTPUT_BYTES {
+                return false;
+            }
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -831,6 +883,9 @@ impl Shader {
                 }
             }
         }
+        // Adaptive Wave32 Mesh LocalSize=32 folding (must run after optimise() and before
+        // metadata/PSV0 emission so declared threads match the folded module).
+        self.try_fold_mesh_wave32();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1372,4 +1427,132 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+#[cfg(test)]
+mod mesh_ls32_tests {
+    use super::*;
+    use super::super::bitcode::Term;
+
+    #[test]
+    fn mesh_ls32_adaptive_folding_and_safety_guards() {
+        use super::super::{MeshLs32, TEST_MESH_LS32, set_host_max_wave};
+        set_host_max_wave(32);
+
+        struct ResetMode(Option<MeshLs32>);
+        impl Drop for ResetMode {
+            fn drop(&mut self) {
+                TEST_MESH_LS32.set(self.0);
+            }
+        }
+        let _guard = ResetMode(TEST_MESH_LS32.get());
+
+        let make_mesh = |out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool| {
+            let mut s = Shader::new(false);
+            s.threads = Some([128, 1, 1]);
+            s.mesh = Some(Mesh {
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+            });
+            for row in 0..out_rows {
+                s.outputs.push(SigElement {
+                    name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                    index: if row == 0 { 0 } else { row - 1 },
+                    kind: if row == 0 { 3 } else { 0 },
+                    comp: 9,
+                    interp: 0,
+                    row: Some(row),
+                    col: 0,
+                    cols: 4,
+                    usage: 0xF,
+                    half: false,
+                });
+            }
+            if with_lds {
+                s.lds_dwords = 16;
+                let _ = s.lds();
+            }
+            let b = s.entry;
+            let void = s.t.void;
+            let i32t = s.t.i32;
+            let c128 = s.m.i32(128);
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
+            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            if with_barrier {
+                let m9 = s.m.i32(9);
+                s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
+            }
+            if with_quad {
+                let lane0 = s.m.i32(0);
+                let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
+            }
+            if with_uav_store {
+                let uav = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(i32t);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
+            }
+            let z = s.m.i32(0);
+            s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+
+        // 1. Compact mesh (1 output row = 2048 B <= 8192 B): folds under Auto, keeps [128,1,1] under Off.
+        TEST_MESH_LS32.set(Some(MeshLs32::Off));
+        let mut s_off = make_mesh(1, false, false, false, false);
+        assert!(!s_off.try_fold_mesh_wave32());
+        assert_eq!(s_off.threads, Some([128, 1, 1]));
+
+        TEST_MESH_LS32.set(Some(MeshLs32::Auto));
+        let mut s_auto = make_mesh(1, false, false, false, false);
+        assert!(s_auto.try_fold_mesh_wave32(), "compact safe mesh must fold under Auto");
+        assert_eq!(s_auto.threads, Some([32, 1, 1]));
+        let (counts_b0, counts_all, flat_calls, reached) = s_auto.m.mesh_fold_summary();
+        assert_eq!((counts_b0, counts_all), (1, 1), "setMeshOutputCounts must execute once in block 0");
+        assert_eq!(flat_calls, 1, "flattenedThreadIdInGroup must execute once in block 0");
+        assert!(reached >= 4, "folded loop must contain outer_entry, loop_header, body, latch, exit");
+        let dxil = s_auto.finish();
+        assert!(!dxil.is_empty());
+
+        // 2. Heavy foliage/G-Buffer mesh (9 output rows = 18432 B > 8192 B):
+        //    Auto keeps [128,1,1] to protect SM warp occupancy; All folds to [32,1,1].
+        TEST_MESH_LS32.set(Some(MeshLs32::Auto));
+        let mut s_heavy_auto = make_mesh(9, false, false, false, false);
+        assert!(!s_heavy_auto.try_fold_mesh_wave32(), "heavy mesh >8KiB must stay [128,1,1] under Auto");
+        assert_eq!(s_heavy_auto.threads, Some([128, 1, 1]));
+
+        TEST_MESH_LS32.set(Some(MeshLs32::All));
+        let mut s_heavy_all = make_mesh(9, false, false, false, false);
+        assert!(s_heavy_all.try_fold_mesh_wave32(), "heavy safe mesh folds under All");
+        assert_eq!(s_heavy_all.threads, Some([32, 1, 1]));
+
+        // 3. Safety negatives (even under All): LDS, barrier, quad ops, UAV stores,
+        //    stateful RayQuery intrinsics, and WaveSize(64) declarations must all be rejected.
+        let mut bad_rayquery = make_mesh(1, false, false, false, false);
+        {
+            let b = bad_rayquery.entry;
+            let i32t = bad_rayquery.t.i32;
+            let zero = bad_rayquery.m.i32(0);
+            // Insert allocateRayQuery (178, Effect::Writes) before Ret.
+            let _ = bad_rayquery.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[zero]);
+        }
+        let mut bad_wave64 = make_mesh(1, false, false, false, false);
+        bad_wave64.wave_size = Some(64);
+
+        for (label, mut bad) in [
+            ("lds", make_mesh(1, true, false, false, false)),
+            ("barrier", make_mesh(1, false, true, false, false)),
+            ("quad", make_mesh(1, false, false, true, false)),
+            ("uav_store", make_mesh(1, false, false, false, true)),
+            ("allocateRayQuery", bad_rayquery),
+            ("wave_size_64", bad_wave64),
+        ] {
+            assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
+            assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
+        }
+    }
 }

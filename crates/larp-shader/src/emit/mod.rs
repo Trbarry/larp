@@ -196,6 +196,57 @@ pub fn native_f16_rne() -> bool {
     *ON.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
 }
 
+/// Adaptive Wave32 mesh shader `LocalSize=32` folding mode (`LARP_MESH_LS32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeshLs32 {
+    /// Default disabled (`0`/`off`/`false`/`no` or unset): keep console mesh workgroup size (`[128, 1, 1]`).
+    Off = 0,
+    /// Opt-in adaptive mode (`auto`/`1`/`on`/`true`/`yes`): fold proven lane-independent, zero-LDS,
+    /// zero-barrier, zero-UAV-write mesh shaders with compact output storage (`<= 8 KiB`,
+    /// e.g. depth/shadow/lightweight geometry) to `[32, 1, 1]` single-warp multi-pass execution,
+    /// keeping heavy high-attribute G-Buffer / foliage mesh shaders (`> 8 KiB`) at `[128, 1, 1]`
+    /// to preserve SM active-warp latency hiding.
+    Auto = 1,
+    /// Explicit A/B mode (`all`): fold all proven safe zero-LDS, zero-barrier, zero-UAV-write,
+    /// lane-independent mesh shaders regardless of output byte size.
+    All = 2,
+}
+
+fn parse_mesh_ls32(value: Option<&str>) -> MeshLs32 {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("auto")
+                || v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            MeshLs32::Auto
+        }
+        Some(v) if v.eq_ignore_ascii_case("all") => MeshLs32::All,
+        _ => MeshLs32::Off,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MESH_LS32: std::cell::Cell<Option<MeshLs32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_MESH_LS32` (opt-in, default [`MeshLs32::Off`]; `auto`/`1`/`on`/`true`/`yes` enables
+/// adaptive `<= 8 KiB` folding, `all` folds every proven-safe mesh for A/B testing):
+/// controls Wave32 single-warp `LocalSize=32` folding for formally-proven-safe mesh shaders.
+/// Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
+pub fn mesh_ls32() -> MeshLs32 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MESH_LS32.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<MeshLs32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mesh_ls32(std::env::var("LARP_MESH_LS32").ok().as_deref()))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -1353,5 +1404,45 @@ mod tests {
         assert_eq!(parse_shader_opt_licm(Some("0x380")), LICM | BARRIERS | HOIST);
         assert_eq!(parse_shader_opt_licm(Some("0x18f")), LICM | BARRIERS);
         assert_eq!(parse_shader_opt_licm(Some("invalid")), 0);
+    }
+}
+
+#[cfg(test)]
+mod mesh_ls32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_ls32_defaults_off_and_honors_auto_and_all() {
+        assert_eq!(parse_mesh_ls32(None), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("0")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("off")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("FALSE")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some(" no ")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("invalid")), MeshLs32::Off);
+
+        assert_eq!(parse_mesh_ls32(Some("auto")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some(" AUTO ")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("1")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("on")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("TRUE")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some(" yes ")), MeshLs32::Auto);
+
+        assert_eq!(parse_mesh_ls32(Some("all")), MeshLs32::All);
+        assert_eq!(parse_mesh_ls32(Some(" ALL ")), MeshLs32::All);
+
+        struct Reset(Option<MeshLs32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_MESH_LS32.set(self.0);
+            }
+        }
+        let _guard = Reset(TEST_MESH_LS32.get());
+        TEST_MESH_LS32.set(Some(MeshLs32::Off));
+        assert_eq!(mesh_ls32(), MeshLs32::Off);
+        TEST_MESH_LS32.set(Some(MeshLs32::Auto));
+        assert_eq!(mesh_ls32(), MeshLs32::Auto);
+        TEST_MESH_LS32.set(Some(MeshLs32::All));
+        assert_eq!(mesh_ls32(), MeshLs32::All);
     }
 }

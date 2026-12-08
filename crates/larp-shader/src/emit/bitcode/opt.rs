@@ -1650,7 +1650,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32, deep_const_loads: bool) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32, deep_const_loads: bool) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
